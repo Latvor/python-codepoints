@@ -1,6 +1,7 @@
 //! Python strings are sequences of code points, including isolated surrogates.
 //! The optional UTF-8 cache is available only when every point is a scalar.
 pub mod regex;
+mod unicode;
 use std::{
     cmp::Ordering,
     fmt,
@@ -89,7 +90,7 @@ impl PyString {
         }
     }
     pub fn has_lone(&self) -> bool {
-        self.points.iter().any(|p| (0xd800..=0xdfff).contains(p))
+        !self.points.is_empty() && self.utf8.is_none()
     }
     pub fn len(&self) -> usize {
         self.points.len()

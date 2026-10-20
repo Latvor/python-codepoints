@@ -412,7 +412,7 @@ fn emit(out: &mut String, n: &Node, base: Option<u32>, ascii: bool) {
             }
             out.push(')')
         }
-        Node::Group(n) => {
+        Node::Group(_, n) => {
             out.push('(');
             emit(out, n, base, ascii);
             out.push(')')
@@ -436,7 +436,7 @@ fn emit(out: &mut String, n: &Node, base: Option<u32>, ascii: bool) {
                 out.push('?')
             }
         }
-        Node::Backref(n, _) => out.push_str(&format!(r"\{n}")),
+        Node::Backref(n) => out.push_str(&format!(r"\{n}")),
     }
 }
 #[cfg(test)]

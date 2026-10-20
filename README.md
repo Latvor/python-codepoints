@@ -61,9 +61,18 @@ folding; this adapter does not implement it. Case-sensitive references remain.
 Capturing groups that are structurally nullable anywhere inside a repetition
 (including optional/bounded repetition) are refused, as are capturing groups
 under a zero repeat such as `(a){0}`. `(a?)*` and `(a|())*` therefore refuse.
-Noncapturing equivalents and unquantified nullable captures remain admitted.
-Nullability includes zero-width assertions and the parsed referenced group's
-nullability. Capture vectors always have the pattern's syntactic group count
+All repetitions whose bodies are structurally nullable are also refused with
+`nullable repetition body`, whether capturing or noncapturing, greedy or lazy,
+optional, zero-count or bounded. Examples include `(?:a?|b)*`, `(?:(a)?|b)*`
+and `(?:\b|a*\W+?){0,2}`. Removing captures does not exempt a nullable body.
+Unquantified nullable groups and non-nullable repeated bodies remain admitted.
+For example, `a*` remains admitted: its body consumes one point even though
+the repeat itself can match empty.
+One postorder AST walk computes nullability and admission together, including
+empty alternatives, zero-minimum repeats, assertions/boundaries, and the prior
+referenced group's facts. Zero-width assertions are conservatively nullable;
+this does not attempt to prove whether their conditions can succeed.
+Capture vectors always have the pattern's syntactic group count
 plus one; absent groups are `None`, including any optimized out by the backend.
 These restrictions affect regex consumers instead of substituting different
 capture-update rules.

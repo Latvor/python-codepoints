@@ -15,10 +15,16 @@ pub(super) enum Node {
     Boundary(bool),
     Sequence(Vec<Node>),
     Alternative(Vec<Node>),
-    Group(Box<Node>),
+    Group(usize, Box<Node>),
     Look(&'static str, Box<Node>),
     Repeat(Box<Node>, usize, Option<usize>, bool),
-    Backref(usize, bool),
+    Backref(usize),
+}
+#[derive(Clone, Copy, Default)]
+struct Analysis {
+    nullable: bool,
+    captures: bool,
+    nullable_capture: bool,
 }
 impl Node {
     pub fn width(&self) -> Option<usize> {
@@ -31,7 +37,7 @@ impl Node {
             | Self::Boundary(_)
             | Self::Look(..) => Some(0),
             Self::Point(_) | Self::Category(_) | Self::Class(..) | Self::Any(_) => Some(1),
-            Self::Group(n) => n.width(),
+            Self::Group(_, n) => n.width(),
             Self::Sequence(ns) => ns
                 .iter()
                 .try_fold(0usize, |sum, n| sum.checked_add(n.width()?)),
@@ -57,7 +63,7 @@ impl Node {
                     n.literals(out)
                 }
             }
-            Self::Group(n) | Self::Look(_, n) | Self::Repeat(n, ..) => n.literals(out),
+            Self::Group(_, n) | Self::Look(_, n) | Self::Repeat(n, ..) => n.literals(out),
             _ => (),
         }
     }
@@ -70,66 +76,89 @@ impl Node {
         match self {
             Self::Backref(..) => true,
             Self::Sequence(ns) | Self::Alternative(ns) => ns.iter().any(Self::has_backref),
-            Self::Group(n) | Self::Look(_, n) | Self::Repeat(n, ..) => n.has_backref(),
+            Self::Group(_, n) | Self::Look(_, n) | Self::Repeat(n, ..) => n.has_backref(),
             _ => false,
         }
     }
-    fn nullable(&self) -> bool {
+    // One postorder admission/nullability walk. Closed groups contribute their
+    // facts before any reference; parsing itself performs no nullability walk.
+    fn analyze(&self, ignore_case: bool, groups: &mut [Option<bool>]) -> Result<Analysis> {
         match self {
             Self::Empty
             | Self::Start(_)
             | Self::End(_)
             | Self::AbsoluteStart
             | Self::AbsoluteEnd
-            | Self::Boundary(_)
-            | Self::Look(..) => true,
-            Self::Point(_) | Self::Category(_) | Self::Class(..) | Self::Any(_) => false,
-            Self::Sequence(ns) => ns.iter().all(Self::nullable),
-            Self::Alternative(ns) => ns.iter().any(Self::nullable),
-            Self::Group(n) => n.nullable(),
-            Self::Repeat(n, min, ..) => *min == 0 || n.nullable(),
-            Self::Backref(_, nullable) => *nullable,
-        }
-    }
-    fn has_capture(&self) -> bool {
-        match self {
-            Self::Group(_) => true,
-            Self::Sequence(ns) | Self::Alternative(ns) => ns.iter().any(Self::has_capture),
-            Self::Look(_, n) | Self::Repeat(n, ..) => n.has_capture(),
-            _ => false,
-        }
-    }
-    fn has_nullable_capture(&self) -> bool {
-        match self {
-            Self::Group(n) => n.nullable() || n.has_nullable_capture(),
-            Self::Sequence(ns) | Self::Alternative(ns) => ns.iter().any(Self::has_nullable_capture),
-            Self::Look(_, n) | Self::Repeat(n, ..) => n.has_nullable_capture(),
-            _ => false,
-        }
-    }
-    fn validate_operations(&self, ignore_case: bool) -> Result<()> {
-        match self {
-            Self::Backref(..) if ignore_case => {
-                return Err(unsupported("case-insensitive backreference"));
-            }
-            Self::Repeat(n, _, max, _) => {
-                if *max == Some(0) && n.has_capture() {
-                    return Err(unsupported("capturing group under zero repeat"));
-                }
-                if n.has_nullable_capture() {
-                    return Err(unsupported("nullable capturing group inside repetition"));
-                }
-                n.validate_operations(ignore_case)?;
+            | Self::Boundary(_) => Ok(Analysis {
+                nullable: true,
+                ..Analysis::default()
+            }),
+            Self::Point(_) | Self::Category(_) | Self::Class(..) | Self::Any(_) => {
+                Ok(Analysis::default())
             }
             Self::Sequence(ns) | Self::Alternative(ns) => {
+                let sequence = matches!(self, Self::Sequence(_));
+                let mut facts = Analysis {
+                    nullable: sequence,
+                    ..Analysis::default()
+                };
                 for n in ns {
-                    n.validate_operations(ignore_case)?
+                    let child = n.analyze(ignore_case, groups)?;
+                    facts.nullable = if sequence {
+                        facts.nullable && child.nullable
+                    } else {
+                        facts.nullable || child.nullable
+                    };
+                    facts.captures |= child.captures;
+                    facts.nullable_capture |= child.nullable_capture;
                 }
+                Ok(facts)
             }
-            Self::Group(n) | Self::Look(_, n) => n.validate_operations(ignore_case)?,
-            _ => (),
+            Self::Group(number, n) => {
+                let mut facts = n.analyze(ignore_case, groups)?;
+                *groups
+                    .get_mut(*number)
+                    .ok_or_else(|| invalid("group number outside syntax tree"))? =
+                    Some(facts.nullable);
+                facts.captures = true;
+                facts.nullable_capture |= facts.nullable;
+                Ok(facts)
+            }
+            Self::Look(_, n) => Ok(Analysis {
+                nullable: true,
+                ..n.analyze(ignore_case, groups)?
+            }),
+            Self::Backref(number) => {
+                if ignore_case {
+                    return Err(unsupported("case-insensitive backreference"));
+                }
+                let nullable = groups
+                    .get(*number)
+                    .copied()
+                    .flatten()
+                    .ok_or_else(|| invalid("reference precedes group analysis"))?;
+                Ok(Analysis {
+                    nullable,
+                    ..Analysis::default()
+                })
+            }
+            Self::Repeat(n, min, max, _) => {
+                let facts = n.analyze(ignore_case, groups)?;
+                if *max == Some(0) && facts.captures {
+                    return Err(unsupported("capturing group under zero repeat"));
+                }
+                if facts.nullable_capture {
+                    return Err(unsupported("nullable capturing group inside repetition"));
+                }
+                if facts.nullable {
+                    return Err(unsupported("nullable repetition body"));
+                }
+                Ok(Analysis {
+                    nullable: *min == 0 || facts.nullable,
+                    ..facts
+                })
+            }
         }
-        Ok(())
     }
 }
 #[derive(Clone, Copy, Debug, Default)]
@@ -150,7 +179,7 @@ struct Parser<'a> {
     i: usize,
     flags: Flags,
     groups: usize,
-    closed: Vec<(usize, bool)>,
+    closed: Vec<usize>,
     literals: Vec<u32>,
     depth: usize,
 }
@@ -191,7 +220,7 @@ impl Parsed {
         if p.i != p.p.len() {
             return Err(invalid("unbalanced parenthesis"));
         }
-        node.validate_operations(p.flags.i)?;
+        node.analyze(p.flags.i, &mut vec![None; p.groups + 1])?;
         Ok(Self {
             node,
             flags: p.flags,
@@ -308,8 +337,8 @@ impl Parser<'_> {
         }
         self.depth -= 1;
         if let Some(number) = number {
-            self.closed.push((number, n.nullable()));
-            Ok(Node::Group(Box::new(n)))
+            self.closed.push(number);
+            Ok(Node::Group(number, Box::new(n)))
         } else if let Some(kind) = look {
             if kind.starts_with("?<") && n.has_backref() {
                 return Err(unsupported("backreference in lookbehind"));
@@ -390,13 +419,12 @@ impl Parser<'_> {
                     self.i += 1;
                     n = n * 10 + (p - 48) as usize
                 }
-                let Some((_, nullable)) = self.closed.iter().find(|(number, _)| *number == n)
-                else {
+                if !self.closed.contains(&n) {
                     return Err(invalid(
                         "invalid group reference or reference to an open group",
                     ));
-                };
-                Node::Backref(n, *nullable)
+                }
+                Node::Backref(n)
             }
             78 | 112 | 80 | 107 | 103 => {
                 return Err(unsupported(

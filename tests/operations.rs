@@ -79,7 +79,7 @@ fn unsupported_capture_updates_are_named_refusals() {
             "{pattern}"
         );
     }
-    for pattern in ["(?:a?)*", "(?:a|(?:))*", "(?:a){0}", "(a?)", "(a|())"] {
+    for pattern in ["(?:a|b)*", "(?:a){0}", "(a?)", "(a|())"] {
         assert!(Regex::new(pattern).is_ok(), "{pattern}")
     }
 }

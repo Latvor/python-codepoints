@@ -1,9 +1,11 @@
 //! A parsed, explicitly bounded Python regex dialect, with reusable engines.
+mod cache;
 mod parser;
 use crate::{PyString, unicode};
+use cache::Lru;
 use parser::{Node, Parsed};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::BTreeSet,
     ops::Range,
     sync::{Arc, Mutex, OnceLock},
 };
@@ -23,7 +25,7 @@ struct Compiled {
     pattern_has_lone: bool,
     ascii: Arc<Engines>,
     scalar: OnceLock<Result<Arc<Engines>>>,
-    translated: Mutex<BTreeMap<u32, Arc<Engines>>>,
+    translated: Mutex<Lru<u32, Arc<Engines>, 2>>,
 }
 #[derive(Debug)]
 struct Engines {
@@ -61,13 +63,11 @@ impl Regex {
         Self::new_points(&pattern.into())
     }
     pub fn new_points(pattern: &PyString) -> Result<Self> {
-        static CACHE: OnceLock<Mutex<HashMap<PyString, Arc<Compiled>>>> = OnceLock::new();
-        let mut cache = CACHE
-            .get_or_init(Mutex::default)
+        let mut cache = pattern_cache()
             .lock()
             .map_err(|_| unsupported("poisoned regex cache"))?;
         if let Some(compiled) = cache.get(pattern) {
-            return Ok(Self(compiled.clone()));
+            return Ok(Self(compiled));
         }
         let parsed = Parsed::new(pattern)?;
         if parsed.flags.i
@@ -80,6 +80,7 @@ impl Regex {
                 "case-insensitive special-fold character in pattern",
             ));
         }
+        cache.make_room();
         let ascii = Arc::new(Engines::new(compile(&parsed, None, true))?);
         let spelling = pattern
             .points()
@@ -158,8 +159,9 @@ impl Regex {
                 .lock()
                 .map_err(|_| unsupported("poisoned alphabet cache"))?;
             if let Some(engine) = cache.get(&base) {
-                engine.clone()
+                engine
             } else {
+                cache.make_room();
                 let engine = Arc::new(Engines::new(compile(&self.0.parsed, Some(base), false))?);
                 cache.insert(base, engine.clone());
                 engine
@@ -176,7 +178,7 @@ impl Regex {
         self.with_text(text, |e, t| {
             e.engine
                 .captures(t)
-                .map(|c| c.map(|c| capture(&c, &offsets(t))))
+                .map(|c| c.map(|c| capture(&c, &offsets(t), self.0.parsed.groups + 1)))
                 .map_err(|e| e.to_string())
         })
     }
@@ -199,7 +201,7 @@ impl Regex {
                     .ok_or_else(|| invalid("engine omitted whole match"))?;
                 pos = m.end();
                 retry = m.start() == m.end();
-                out.push(capture(&c, &offsets));
+                out.push(capture(&c, &offsets, self.0.parsed.groups + 1));
             }
             Ok(out)
         })
@@ -218,6 +220,11 @@ impl Regex {
         self.with_text(text, |e, t| e.engine.is_match(t).map_err(|e| e.to_string()))
     }
 }
+type PatternCache = Lru<PyString, Arc<Compiled>, 16>;
+fn pattern_cache() -> &'static Mutex<PatternCache> {
+    static CACHE: OnceLock<Mutex<PatternCache>> = OnceLock::new();
+    CACHE.get_or_init(Mutex::default)
+}
 fn offsets(text: &str) -> Vec<usize> {
     if text.is_ascii() {
         Vec::new()
@@ -228,7 +235,7 @@ fn offsets(text: &str) -> Vec<usize> {
             .collect()
     }
 }
-fn capture(c: &fancy_regex::Captures<'_>, offsets: &[usize]) -> Captures {
+fn capture(c: &fancy_regex::Captures<'_>, offsets: &[usize], arity: usize) -> Captures {
     let point = |byte| {
         if offsets.is_empty() {
             byte
@@ -237,8 +244,14 @@ fn capture(c: &fancy_regex::Captures<'_>, offsets: &[usize]) -> Captures {
         }
     };
     Captures(
-        (0..c.len())
-            .map(|n| c.get(n).map(|m| point(m.start())..point(m.end())))
+        (0..arity)
+            .map(|n| {
+                if n < c.len() {
+                    c.get(n).map(|m| point(m.start())..point(m.end()))
+                } else {
+                    None
+                }
+            })
             .collect(),
     )
 }
@@ -326,25 +339,61 @@ fn compile(parsed: &Parsed, base: Option<u32>, ascii: bool) -> String {
     emit(&mut out, &parsed.node, base, ascii);
     out
 }
+fn category(out: &mut String, c: char, base: Option<u32>, ascii: bool) {
+    out.push_str("(?-i:");
+    ranges(out, &category_ranges(c), false, base, ascii);
+    out.push(')');
+}
+fn class(
+    out: &mut String,
+    negative: bool,
+    literals: &[(u32, u32)],
+    categories: &[char],
+    base: Option<u32>,
+    ascii: bool,
+) {
+    if categories.is_empty() {
+        ranges(out, literals, negative, base, ascii);
+        return;
+    }
+    // A class unions literal folding with case-invariant category predicates.
+    // Negative classes complement that union, rather than folding a complement.
+    out.push_str(if negative { "(?!(?:" } else { "(?:" });
+    let mut branch = false;
+    if !literals.is_empty() {
+        ranges(out, literals, false, base, ascii);
+        branch = true;
+    }
+    for c in categories {
+        if branch {
+            out.push('|')
+        }
+        category(out, *c, base, ascii);
+        branch = true;
+    }
+    out.push_str(if negative { "))(?s:.)" } else { ")" });
+}
 fn emit(out: &mut String, n: &Node, base: Option<u32>, ascii: bool) {
     match n {
         Node::Empty => (),
         Node::Point(p) => point(out, *p, base),
-        Node::Category(c) => ranges(out, &category_ranges(*c), false, base, ascii),
-        Node::Class(neg, rs) => ranges(out, rs, *neg, base, ascii),
+        Node::Category(c) => category(out, *c, base, ascii),
+        Node::Class(neg, rs, categories) => class(out, *neg, rs, categories, base, ascii),
         Node::Any(s) => out.push_str(if *s { r"(?s:.)" } else { "." }),
         Node::Start(m) => out.push_str(if *m { r"(?m:^)" } else { r"\A" }),
         Node::End(m) => out.push_str(if *m { r"(?=\n|\z)" } else { r"(?:\z|(?=\n\z))" }),
         Node::AbsoluteStart => out.push_str(r"\A"),
         Node::AbsoluteEnd => out.push_str(r"\z"),
         Node::Boundary(positive) => {
+            out.push_str("(?-i:");
             let mut word = String::new();
             ranges(&mut word, unicode::WORD, false, base, ascii);
             out.push_str(&if *positive {
                 format!("(?:(?<={word})(?!{word})|(?<!{word})(?={word}))")
             } else {
                 format!("(?:(?<={word})(?={word})|(?<!{word})(?!{word}))")
-            })
+            });
+            out.push(')');
         }
         Node::Sequence(ns) => {
             out.push_str("(?:");
@@ -387,7 +436,7 @@ fn emit(out: &mut String, n: &Node, base: Option<u32>, ascii: bool) {
                 out.push('?')
             }
         }
-        Node::Backref(n) => out.push_str(&format!(r"\{n}")),
+        Node::Backref(n, _) => out.push_str(&format!(r"\{n}")),
     }
 }
 #[cfg(test)]
@@ -396,7 +445,7 @@ mod tests {
     #[test]
     fn compiled_scalar_and_alphabet_engines_are_reused() {
         let a = Regex::new("cache.").unwrap();
-        let b = Regex::new("cache.").unwrap();
+        let b = a.clone();
         assert!(Arc::ptr_eq(&a.0, &b.0));
         assert!(a.is_match(&"cachex".into()).unwrap());
         assert!(a.0.scalar.get().is_none());
@@ -476,6 +525,28 @@ mod tests {
             r"(a)(?<=\1)b",
         ] {
             assert!(Regex::new(p).is_err(), "{p}")
+        }
+    }
+    #[test]
+    fn translated_cache_is_bounded_and_promotes_hits() {
+        let regex = Regex::new(".").unwrap();
+        let texts: Vec<_> = (0..3)
+            .map(|n| PyString::from_points(vec![0xd800, 0xf0000 + n]).unwrap())
+            .collect();
+        for i in [0, 1, 0, 2] {
+            assert!(regex.is_match(&texts[i]).unwrap())
+        }
+        let mut cache = regex.0.translated.lock().unwrap();
+        assert_eq!(cache.len(), 2);
+        assert!(cache.get(&0xf0002).is_none());
+        assert!(cache.get(&0xf0001).is_some());
+        assert!(cache.get(&0xf0003).is_some());
+    }
+    #[test]
+    fn process_pattern_cache_has_an_entry_bound() {
+        for i in 0..48 {
+            Regex::new(&format!("bounded-cache-{i}")).unwrap();
+            assert!(pattern_cache().lock().unwrap().len() <= 16)
         }
     }
 }

@@ -42,6 +42,6 @@ Route's suffix uses the shared adapter. Its Markdown prose is decoded from
 strict UTF-8 and retains the scalar built-in matcher. None of these built-ins
 needs scoped flags, named groups, conditional groups, variable-width lookbehind
 or possessive quantifiers. Audit needs positive/negative lookahead, fixed-width
-lookbehind and numbered backreferences, so those constructs remain in the
+lookbehind and case-sensitive numbered backreferences, so those constructs remain in the
 declared grammar. Path and URL extraction need all-match iteration; existence
 checks alone would lose evidence.

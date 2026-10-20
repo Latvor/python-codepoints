@@ -6,7 +6,7 @@ pub(super) enum Node {
     Empty,
     Point(u32),
     Category(char),
-    Class(bool, Vec<(u32, u32)>),
+    Class(bool, Vec<(u32, u32)>, Vec<char>),
     Any(bool),
     Start(bool),
     End(bool),
@@ -18,7 +18,7 @@ pub(super) enum Node {
     Group(Box<Node>),
     Look(&'static str, Box<Node>),
     Repeat(Box<Node>, usize, Option<usize>, bool),
-    Backref(usize),
+    Backref(usize, bool),
 }
 impl Node {
     pub fn width(&self) -> Option<usize> {
@@ -46,7 +46,7 @@ impl Node {
     pub fn literals(&self, out: &mut Vec<u32>) {
         match self {
             Self::Point(p) => out.push(*p),
-            Self::Class(_, rs) => {
+            Self::Class(_, rs, _) => {
                 for (a, b) in rs {
                     out.push(*a);
                     out.push(*b)
@@ -68,11 +68,68 @@ impl Node {
     }
     fn has_backref(&self) -> bool {
         match self {
-            Self::Backref(_) => true,
+            Self::Backref(..) => true,
             Self::Sequence(ns) | Self::Alternative(ns) => ns.iter().any(Self::has_backref),
             Self::Group(n) | Self::Look(_, n) | Self::Repeat(n, ..) => n.has_backref(),
             _ => false,
         }
+    }
+    fn nullable(&self) -> bool {
+        match self {
+            Self::Empty
+            | Self::Start(_)
+            | Self::End(_)
+            | Self::AbsoluteStart
+            | Self::AbsoluteEnd
+            | Self::Boundary(_)
+            | Self::Look(..) => true,
+            Self::Point(_) | Self::Category(_) | Self::Class(..) | Self::Any(_) => false,
+            Self::Sequence(ns) => ns.iter().all(Self::nullable),
+            Self::Alternative(ns) => ns.iter().any(Self::nullable),
+            Self::Group(n) => n.nullable(),
+            Self::Repeat(n, min, ..) => *min == 0 || n.nullable(),
+            Self::Backref(_, nullable) => *nullable,
+        }
+    }
+    fn has_capture(&self) -> bool {
+        match self {
+            Self::Group(_) => true,
+            Self::Sequence(ns) | Self::Alternative(ns) => ns.iter().any(Self::has_capture),
+            Self::Look(_, n) | Self::Repeat(n, ..) => n.has_capture(),
+            _ => false,
+        }
+    }
+    fn has_nullable_capture(&self) -> bool {
+        match self {
+            Self::Group(n) => n.nullable() || n.has_nullable_capture(),
+            Self::Sequence(ns) | Self::Alternative(ns) => ns.iter().any(Self::has_nullable_capture),
+            Self::Look(_, n) | Self::Repeat(n, ..) => n.has_nullable_capture(),
+            _ => false,
+        }
+    }
+    fn validate_operations(&self, ignore_case: bool) -> Result<()> {
+        match self {
+            Self::Backref(..) if ignore_case => {
+                return Err(unsupported("case-insensitive backreference"));
+            }
+            Self::Repeat(n, _, max, _) => {
+                if *max == Some(0) && n.has_capture() {
+                    return Err(unsupported("capturing group under zero repeat"));
+                }
+                if n.has_nullable_capture() {
+                    return Err(unsupported("nullable capturing group inside repetition"));
+                }
+                n.validate_operations(ignore_case)?;
+            }
+            Self::Sequence(ns) | Self::Alternative(ns) => {
+                for n in ns {
+                    n.validate_operations(ignore_case)?
+                }
+            }
+            Self::Group(n) | Self::Look(_, n) => n.validate_operations(ignore_case)?,
+            _ => (),
+        }
+        Ok(())
     }
 }
 #[derive(Clone, Copy, Debug, Default)]
@@ -86,13 +143,14 @@ pub(super) struct Parsed {
     pub node: Node,
     pub flags: Flags,
     pub literals: Vec<u32>,
+    pub groups: usize,
 }
 struct Parser<'a> {
     p: &'a [u32],
     i: usize,
     flags: Flags,
     groups: usize,
-    closed: Vec<usize>,
+    closed: Vec<(usize, bool)>,
     literals: Vec<u32>,
     depth: usize,
 }
@@ -133,10 +191,12 @@ impl Parsed {
         if p.i != p.p.len() {
             return Err(invalid("unbalanced parenthesis"));
         }
+        node.validate_operations(p.flags.i)?;
         Ok(Self {
             node,
             flags: p.flags,
             literals: p.literals,
+            groups: p.groups,
         })
     }
 }
@@ -248,7 +308,7 @@ impl Parser<'_> {
         }
         self.depth -= 1;
         if let Some(number) = number {
-            self.closed.push(number);
+            self.closed.push((number, n.nullable()));
             Ok(Node::Group(Box::new(n)))
         } else if let Some(kind) = look {
             if kind.starts_with("?<") && n.has_backref() {
@@ -330,12 +390,13 @@ impl Parser<'_> {
                     self.i += 1;
                     n = n * 10 + (p - 48) as usize
                 }
-                if !self.closed.contains(&n) {
+                let Some((_, nullable)) = self.closed.iter().find(|(number, _)| *number == n)
+                else {
                     return Err(invalid(
                         "invalid group reference or reference to an open group",
                     ));
-                }
-                Node::Backref(n)
+                };
+                Node::Backref(n, *nullable)
             }
             78 | 112 | 80 | 107 | 103 => {
                 return Err(unsupported(
@@ -356,6 +417,7 @@ impl Parser<'_> {
             self.i += 1
         }
         let mut parts = Vec::new();
+        let mut categories = Vec::new();
         let mut first = true;
         let mut closed = false;
         while let Some(c) = self.take() {
@@ -395,7 +457,7 @@ impl Parser<'_> {
             } else {
                 match n {
                     Node::Point(p) => parts.push((p, p)),
-                    Node::Category(c) => parts.extend(super::category_ranges(c)),
+                    Node::Category(c) => categories.push(c),
                     _ => unreachable!(),
                 }
             }
@@ -412,7 +474,7 @@ impl Parser<'_> {
                 merged.push((a, b))
             }
         }
-        Ok(Node::Class(neg, merged))
+        Ok(Node::Class(neg, merged, categories))
     }
     fn quantify(&mut self, n: Node) -> Result<Node> {
         let bounds = match self.peek() {

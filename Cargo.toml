@@ -1,0 +1,9 @@
+[package]
+name = "python-codepoints"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Python code-point strings and checked regex projection, including isolated surrogates"
+
+[dependencies]
+fancy-regex = "=0.17.0"

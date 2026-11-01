@@ -4,8 +4,16 @@ A small Rust library for Python string semantics at read-only JSON command
 boundaries. `PyString` stores the complete `Vec<u32>` sequence, including isolated
 surrogates. Equality, ordering and hashing use only that sequence. A UTF-8 view is
 available only for scalar-only strings; there is no replacement-character view
-or implicit string coercion. JSON string decoding/quoting, slicing, lowercase,
-normalization helpers and Windows UTF-16 paths preserve the same code points.
+or implicit string coercion. Slicing, lowercase and normalization helpers work
+on the stored point sequence; Windows paths use UTF-16 units.
+
+JSON decoding follows Python's surrogate-pair rules: an escaped high surrogate
+immediately followed by an escaped low surrogate becomes one scalar. Isolated,
+reversed or separated surrogate units remain individual code points. Quoting
+and decoding therefore do not round-trip every sequence constructible with
+`PyString::from_points`: `[0xd800, 0xdc00]` and `[0x10000]` both quote to
+`"\ud800\udc00"` in ASCII mode, and decoding that token yields `[0x10000]`.
+Those two point sequences remain distinct in memory.
 
 ```rust
 use python_codepoints::PyString;

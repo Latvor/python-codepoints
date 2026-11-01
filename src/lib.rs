@@ -1,5 +1,8 @@
 //! Python strings are sequences of code points, including isolated surrogates.
 //! The optional UTF-8 cache is available only when every point is a scalar.
+//! JSON decoding combines adjacent escaped high/low surrogates into one scalar,
+//! so quoting and decoding need not preserve every constructible point sequence.
+//! Isolated, reversed or separated units remain individual code points.
 pub mod regex;
 mod unicode;
 use std::{

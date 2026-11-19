@@ -105,4 +105,25 @@ fn admitted_capture_vectors_retain_all_syntactic_slots() {
         .unwrap()
         .unwrap();
     assert_eq!(c.0, vec![Some(0..1), None, None]);
+
+    // A nullable group can participate with an empty span; an absent group
+    // still owns a slot but has no span.
+    for (pattern, expected) in [
+        ("(a?)", vec![Some(0..0), Some(0..0)]),
+        ("(a{0})", vec![Some(0..0), Some(0..0)]),
+        ("(a)?", vec![Some(0..0), None]),
+        ("(a?)(b)?", vec![Some(0..0), Some(0..0), None]),
+        ("(a|())", vec![Some(0..0), Some(0..0), Some(0..0)]),
+    ] {
+        let regex = Regex::new(pattern).unwrap();
+        let text = PyString::from("");
+        assert_eq!(
+            regex.captures(&text).unwrap().unwrap().0,
+            expected,
+            "captures: {pattern} on empty input"
+        );
+        let all = regex.captures_all(&text).unwrap();
+        assert_eq!(all.len(), 1, "captures_all: {pattern} on empty input");
+        assert_eq!(all[0].0, expected, "captures_all: {pattern} on empty input");
+    }
 }

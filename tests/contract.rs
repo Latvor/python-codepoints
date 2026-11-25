@@ -45,3 +45,55 @@ fn ordinary_text_never_needs_a_surrogate_alphabet() {
     let text = PyString::from_points((0..64).map(|n| 0xf0000 + n * 2048).collect()).unwrap();
     assert_eq!(Regex::new(r":\d+$").unwrap().find(&text).unwrap(), None);
 }
+#[test]
+fn huge_and_nested_repeat_counts_return_errors_without_overflow() {
+    for pattern in [
+        "(?:aa){9223372036854775808}",
+        "(?:aa){4294967296}",
+        "((?:aa){1000000000}){10000000000}",
+        "((?:aa){2000000000}){2000000000}",
+    ] {
+        let err = Regex::new(pattern).unwrap_err();
+        assert!(err.contains("repeat count too large"), "{pattern}: {err}");
+    }
+}
+#[test]
+fn display_formats_lone_surrogates_without_panicking() {
+    let scalar = PyString::from("plain text");
+    assert_eq!(format!("{scalar}"), "plain text");
+    let lone = PyString::from_points(vec![0x61, 0xd800, 0x62]).unwrap();
+    assert_eq!(format!("{lone}"), r"a\ud800b");
+    assert_eq!(lone.to_string(), r"a\ud800b");
+}
+#[test]
+fn invalid_patterns_do_not_evict_cached_patterns() {
+    let first = Regex::new("cache-preserve-0").unwrap();
+    for i in 1..16 {
+        let _ = Regex::new(&format!("cache-preserve-{i}")).unwrap();
+    }
+    for bad in ["[unterminated", "(?i", "a*?+", "(?:aa){9223372036854775808}"] {
+        assert!(Regex::new(bad).is_err(), "{bad}");
+    }
+    let again = Regex::new("cache-preserve-0").unwrap();
+    assert_eq!(first.as_str(), again.as_str());
+}
+#[test]
+fn parser_diagnostics_and_unclosed_braces_match_python_re() {
+    let eof_flag = Regex::new("(?i").unwrap_err();
+    assert!(eof_flag.contains("missing )"), "{eof_flag}");
+    let lazy_plus = Regex::new("a*?+").unwrap_err();
+    assert!(lazy_plus.contains("multiple repeat"), "{lazy_plus}");
+    let possessive = Regex::new("a++").unwrap_err();
+    assert!(possessive.contains("possessive quantifier"), "{possessive}");
+    let literal = Regex::new("{99999999999999999999999999x").unwrap();
+    assert!(literal
+        .is_match(&"{99999999999999999999999999x".into())
+        .unwrap());
+}
+#[test]
+fn lone_surrogate_pattern_skips_ascii_engine_and_matches_correctly() {
+    let pat = PyString::from_points(vec![0xd800]).unwrap();
+    let re = Regex::new_points(&pat).unwrap();
+    assert!(re.is_match(&pat).unwrap());
+    assert!(!re.is_match(&"ascii".into()).unwrap());
+}

@@ -65,7 +65,16 @@ impl PartialEq<&str> for PyString {
 }
 impl fmt::Display for PyString {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str().ok_or(fmt::Error)?)
+        if let Some(s) = self.as_str() {
+            return f.write_str(s);
+        }
+        for &p in &self.points {
+            match char::from_u32(p) {
+                Some(c) => fmt::Write::write_char(f, c)?,
+                None => write!(f, "\\u{p:04x}")?,
+            }
+        }
+        Ok(())
     }
 }
 impl PyString {

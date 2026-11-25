@@ -20,11 +20,14 @@ pub(super) enum Node {
     Repeat(Box<Node>, usize, Option<usize>, bool),
     Backref(usize),
 }
+const MAX_REPEAT: usize = u32::MAX as usize;
+
 #[derive(Clone, Copy, Default)]
 struct Analysis {
     nullable: bool,
     captures: bool,
     nullable_capture: bool,
+    max_min_bytes: usize,
 }
 impl Node {
     pub fn width(&self) -> Option<usize> {
@@ -82,7 +85,11 @@ impl Node {
     }
     // One postorder admission/nullability walk. Closed groups contribute their
     // facts before any reference; parsing itself performs no nullability walk.
-    fn analyze(&self, ignore_case: bool, groups: &mut [Option<bool>]) -> Result<Analysis> {
+    fn analyze(
+        &self,
+        ignore_case: bool,
+        groups: &mut [Option<(bool, usize)>],
+    ) -> Result<Analysis> {
         match self {
             Self::Empty
             | Self::Start(_)
@@ -93,9 +100,10 @@ impl Node {
                 nullable: true,
                 ..Analysis::default()
             }),
-            Self::Point(_) | Self::Category(_) | Self::Class(..) | Self::Any(_) => {
-                Ok(Analysis::default())
-            }
+            Self::Point(_) | Self::Category(_) | Self::Class(..) | Self::Any(_) => Ok(Analysis {
+                max_min_bytes: 4,
+                ..Analysis::default()
+            }),
             Self::Sequence(ns) | Self::Alternative(ns) => {
                 let sequence = matches!(self, Self::Sequence(_));
                 let mut facts = Analysis {
@@ -111,6 +119,14 @@ impl Node {
                     };
                     facts.captures |= child.captures;
                     facts.nullable_capture |= child.nullable_capture;
+                    facts.max_min_bytes = if sequence {
+                        facts
+                            .max_min_bytes
+                            .checked_add(child.max_min_bytes)
+                            .ok_or_else(|| invalid("repeat count too large"))?
+                    } else {
+                        facts.max_min_bytes.max(child.max_min_bytes)
+                    };
                 }
                 Ok(facts)
             }
@@ -119,26 +135,31 @@ impl Node {
                 *groups
                     .get_mut(*number)
                     .ok_or_else(|| invalid("group number outside syntax tree"))? =
-                    Some(facts.nullable);
+                    Some((facts.nullable, facts.max_min_bytes));
                 facts.captures = true;
                 facts.nullable_capture |= facts.nullable;
                 Ok(facts)
             }
-            Self::Look(_, n) => Ok(Analysis {
-                nullable: true,
-                ..n.analyze(ignore_case, groups)?
-            }),
+            Self::Look(_, n) => {
+                let facts = n.analyze(ignore_case, groups)?;
+                Ok(Analysis {
+                    nullable: true,
+                    max_min_bytes: 0,
+                    ..facts
+                })
+            }
             Self::Backref(number) => {
                 if ignore_case {
                     return Err(unsupported("case-insensitive backreference"));
                 }
-                let nullable = groups
+                let (nullable, max_min_bytes) = groups
                     .get(*number)
                     .copied()
                     .flatten()
                     .ok_or_else(|| invalid("reference precedes group analysis"))?;
                 Ok(Analysis {
                     nullable,
+                    max_min_bytes,
                     ..Analysis::default()
                 })
             }
@@ -153,8 +174,19 @@ impl Node {
                 if facts.nullable {
                     return Err(unsupported("nullable repetition body"));
                 }
+                let min_bytes = facts
+                    .max_min_bytes
+                    .checked_mul(*min)
+                    .ok_or_else(|| invalid("repeat count too large"))?;
+                if let Some(m) = max {
+                    let _ = facts
+                        .max_min_bytes
+                        .checked_mul(*m)
+                        .ok_or_else(|| invalid("repeat count too large"))?;
+                }
                 Ok(Analysis {
                     nullable: *min == 0 || facts.nullable,
+                    max_min_bytes: min_bytes,
                     ..facts
                 })
             }
@@ -212,8 +244,10 @@ impl Parsed {
                 };
                 p.i += 1;
             }
-            if p.take() != Some(41) {
-                return Err(unsupported("scoped or disabled flags"));
+            match p.take() {
+                Some(41) => (),
+                None => return Err(invalid("missing )")),
+                Some(_) => return Err(unsupported("scoped or disabled flags")),
             }
         }
         let node = p.alternative()?;
@@ -538,7 +572,7 @@ impl Parser<'_> {
         if lazy {
             self.i += 1
         }
-        if self.peek() == Some(43) {
+        if !lazy && self.peek() == Some(43) {
             return Err(unsupported("possessive quantifier"));
         }
         if self.peek().is_some_and(|c| matches!(c, 42 | 43 | 63)) {
@@ -549,36 +583,52 @@ impl Parser<'_> {
         }
         Ok(Node::Repeat(Box::new(n), min, max, lazy))
     }
-    fn decimal(&mut self) -> Result<Option<usize>> {
-        let mut n = None;
-        while let Some(p) = self.peek().filter(|p| (48..=57).contains(p)) {
+    fn scan_digits(&mut self) -> Option<(usize, usize)> {
+        let start = self.i;
+        while self.peek().is_some_and(|p| (48..=57).contains(&p)) {
             self.i += 1;
-            n = Some(
-                n.unwrap_or(0usize)
-                    .checked_mul(10)
-                    .and_then(|n| n.checked_add((p - 48) as usize))
-                    .ok_or_else(|| invalid("repeat count too large"))?,
-            )
+        }
+        (self.i > start).then_some((start, self.i))
+    }
+    fn parse_repeat_digits(&self, range: (usize, usize)) -> Result<usize> {
+        let mut n = 0usize;
+        for &p in &self.p[range.0..range.1] {
+            n = n
+                .checked_mul(10)
+                .and_then(|v| v.checked_add((p - 48) as usize))
+                .filter(|&v| v <= MAX_REPEAT)
+                .ok_or_else(|| invalid("repeat count too large"))?;
         }
         Ok(n)
     }
     fn braces(&mut self) -> Result<Option<(usize, Option<usize>)>> {
         let save = self.i;
         self.i += 1;
-        let a = self.decimal()?;
-        let bounds = if self.peek() == Some(44) {
+        let a_digits = self.scan_digits();
+        let has_comma = self.peek() == Some(44);
+        let b_digits = if has_comma {
             self.i += 1;
-            let b = self.decimal()?;
-            Some((a.unwrap_or(0), b))
+            self.scan_digits()
         } else {
-            a.map(|n| (n, Some(n)))
+            None
         };
-        if self.peek() != Some(125) || bounds.is_none() {
+        if self.peek() != Some(125) || (!has_comma && a_digits.is_none()) {
             self.i = save;
             return Ok(None);
         }
         self.i += 1;
-        let (a, b) = bounds.unwrap();
+        let a = match a_digits {
+            Some(r) => self.parse_repeat_digits(r)?,
+            None => 0,
+        };
+        let b = if has_comma {
+            match b_digits {
+                Some(r) => Some(self.parse_repeat_digits(r)?),
+                None => None,
+            }
+        } else {
+            Some(a)
+        };
         if b.is_some_and(|b| a > b) {
             return Err(invalid("min repeat greater than max repeat"));
         }

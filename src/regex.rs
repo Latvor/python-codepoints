@@ -23,7 +23,7 @@ struct Compiled {
     pattern: String,
     parsed: Parsed,
     pattern_has_lone: bool,
-    ascii: Arc<Engines>,
+    ascii: Option<Arc<Engines>>,
     scalar: OnceLock<Result<Arc<Engines>>>,
     translated: Mutex<Lru<u32, Arc<Engines>, 2>>,
 }
@@ -63,11 +63,13 @@ impl Regex {
         Self::new_points(&pattern.into())
     }
     pub fn new_points(pattern: &PyString) -> Result<Self> {
-        let mut cache = pattern_cache()
-            .lock()
-            .map_err(|_| unsupported("poisoned regex cache"))?;
-        if let Some(compiled) = cache.get(pattern) {
-            return Ok(Self(compiled));
+        {
+            let mut cache = pattern_cache()
+                .lock()
+                .map_err(|_| unsupported("poisoned regex cache"))?;
+            if let Some(compiled) = cache.get(pattern) {
+                return Ok(Self(compiled));
+            }
         }
         let parsed = Parsed::new(pattern)?;
         if parsed.flags.i
@@ -80,14 +82,17 @@ impl Regex {
                 "case-insensitive special-fold character in pattern",
             ));
         }
-        cache.make_room();
-        let ascii = Arc::new(Engines::new(compile(&parsed, None, true))?);
+        let pattern_has_lone = parsed.node.has_lone();
+        let ascii = if pattern_has_lone {
+            None
+        } else {
+            Some(Arc::new(Engines::new(compile(&parsed, None, true))?))
+        };
         let spelling = pattern
             .points()
             .iter()
             .map(|p| char::from_u32(*p).map_or_else(|| format!(r"\u{p:04x}"), |c| c.to_string()))
             .collect();
-        let pattern_has_lone = parsed.node.has_lone();
         let compiled = Arc::new(Compiled {
             pattern: spelling,
             parsed,
@@ -96,6 +101,12 @@ impl Regex {
             scalar: OnceLock::new(),
             translated: Mutex::default(),
         });
+        let mut cache = pattern_cache()
+            .lock()
+            .map_err(|_| unsupported("poisoned regex cache"))?;
+        if let Some(existing) = cache.get(pattern) {
+            return Ok(Self(existing));
+        }
         cache.insert(pattern.clone(), compiled.clone());
         Ok(Self(compiled))
     }
@@ -127,7 +138,12 @@ impl Regex {
                 .as_str()
                 .ok_or_else(|| invalid("scalar text invariant"))?;
             if text.is_ascii() {
-                return f(&self.0.ascii, text);
+                let engine = self
+                    .0
+                    .ascii
+                    .as_ref()
+                    .ok_or_else(|| invalid("ascii engine invariant"))?;
+                return f(engine, text);
             }
             let engine = self
                 .0
@@ -152,19 +168,28 @@ impl Regex {
                 break;
             }
         }
-        let engine = {
+        let cached = {
             let mut cache = self
                 .0
                 .translated
                 .lock()
                 .map_err(|_| unsupported("poisoned alphabet cache"))?;
-            if let Some(engine) = cache.get(&base) {
-                engine
+            cache.get(&base)
+        };
+        let engine = if let Some(engine) = cached {
+            engine
+        } else {
+            let built = Arc::new(Engines::new(compile(&self.0.parsed, Some(base), false))?);
+            let mut cache = self
+                .0
+                .translated
+                .lock()
+                .map_err(|_| unsupported("poisoned alphabet cache"))?;
+            if let Some(existing) = cache.get(&base) {
+                existing
             } else {
-                cache.make_room();
-                let engine = Arc::new(Engines::new(compile(&self.0.parsed, Some(base), false))?);
-                cache.insert(base, engine.clone());
-                engine
+                cache.insert(base, built.clone());
+                built
             }
         };
         let encoded: String = text

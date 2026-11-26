@@ -16,6 +16,30 @@ pub struct PyString {
     points: Vec<u32>,
     utf8: Option<String>,
 }
+/// Error returned when converting between [`PyString`] and a native OS string fails on the current platform.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OsConversionError {
+    /// A non-Windows OS string contained bytes that are not valid UTF-8.
+    NonUnicodeOsStr,
+    /// A [`PyString`] containing isolated surrogates cannot be converted to a non-Windows OS string.
+    SurrogateOnNonWindows,
+}
+impl fmt::Display for OsConversionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NonUnicodeOsStr => {
+                f.write_str("non-Unicode OS path is outside this platform adapter")
+            }
+            Self::SurrogateOnNonWindows => f.write_str("surrogate OS paths require Windows"),
+        }
+    }
+}
+impl std::error::Error for OsConversionError {}
+impl From<OsConversionError> for String {
+    fn from(error: OsConversionError) -> Self {
+        error.to_string()
+    }
+}
 impl PartialEq for PyString {
     fn eq(&self, other: &Self) -> bool {
         self.points == other.points
@@ -303,43 +327,79 @@ impl PyString {
         out.push('"');
         out
     }
+    /// Fallibly convert a native OS string into a [`PyString`].
+    ///
+    /// Windows preserves UTF-16 units, including unpaired surrogates.
+    /// Non-Windows platforms require valid UTF-8 and return
+    /// [`OsConversionError::NonUnicodeOsStr`] otherwise.
     #[cfg(windows)]
-    pub fn from_os(s: &std::ffi::OsStr) -> Self {
+    pub fn try_from_os(s: &std::ffi::OsStr) -> Result<Self, OsConversionError> {
         use std::os::windows::ffi::OsStrExt;
-        Self::valid(
+        Ok(Self::valid(
             char::decode_utf16(s.encode_wide())
                 .map(|r| {
                     r.map(u32::from)
                         .unwrap_or_else(|e| u32::from(e.unpaired_surrogate()))
                 })
                 .collect(),
-        )
+        ))
     }
+    /// Fallibly convert a native OS string into a [`PyString`].
+    ///
+    /// Windows preserves UTF-16 units, including unpaired surrogates.
+    /// Non-Windows platforms require valid UTF-8 and return
+    /// [`OsConversionError::NonUnicodeOsStr`] otherwise.
     #[cfg(not(windows))]
-    pub fn from_os(s: &std::ffi::OsStr) -> Self {
+    pub fn try_from_os(s: &std::ffi::OsStr) -> Result<Self, OsConversionError> {
         s.to_str()
-            .expect("non-Unicode OS path is outside this platform adapter")
-            .into()
+            .map(Self::from)
+            .ok_or(OsConversionError::NonUnicodeOsStr)
     }
+    /// Convert a native OS string into a [`PyString`].
+    ///
+    /// Panics on non-Windows platforms if `s` is not valid UTF-8; use
+    /// [`Self::try_from_os`] for fallible conversion.
+    pub fn from_os(s: &std::ffi::OsStr) -> Self {
+        Self::try_from_os(s).expect("non-Unicode OS path is outside this platform adapter")
+    }
+    /// Fallibly convert this [`PyString`] into a native OS string.
+    ///
+    /// Windows preserves UTF-16 units, including isolated surrogates.
+    /// Non-Windows platforms require scalar Unicode and return
+    /// [`OsConversionError::SurrogateOnNonWindows`] otherwise.
     #[cfg(windows)]
-    pub fn to_os(&self) -> std::ffi::OsString {
+    pub fn try_to_os(&self) -> Result<std::ffi::OsString, OsConversionError> {
         use std::os::windows::ffi::OsStringExt;
         let mut units = Vec::new();
         for p in &self.points {
             if *p <= 0xffff {
                 units.push(*p as u16)
             } else {
-                let mut buf = [0; 2];
-                units.extend_from_slice(char::from_u32(*p).unwrap().encode_utf16(&mut buf))
+                let n = *p - 0x10000;
+                units.push((0xd800 + (n >> 10)) as u16);
+                units.push((0xdc00 + (n & 0x3ff)) as u16);
             }
         }
-        std::ffi::OsString::from_wide(&units)
+        Ok(std::ffi::OsString::from_wide(&units))
     }
+    /// Fallibly convert this [`PyString`] into a native OS string.
+    ///
+    /// Windows preserves UTF-16 units, including isolated surrogates.
+    /// Non-Windows platforms require scalar Unicode and return
+    /// [`OsConversionError::SurrogateOnNonWindows`] otherwise.
     #[cfg(not(windows))]
-    pub fn to_os(&self) -> std::ffi::OsString {
+    pub fn try_to_os(&self) -> Result<std::ffi::OsString, OsConversionError> {
         self.as_str()
+            .map(std::ffi::OsString::from)
+            .ok_or(OsConversionError::SurrogateOnNonWindows)
+    }
+    /// Convert this [`PyString`] into a native OS string.
+    ///
+    /// Panics on non-Windows platforms if `self` contains isolated surrogates;
+    /// use [`Self::try_to_os`] for fallible conversion.
+    pub fn to_os(&self) -> std::ffi::OsString {
+        self.try_to_os()
             .expect("surrogate OS paths require Windows")
-            .into()
     }
 }
 pub fn space(p: u32) -> bool {
@@ -382,5 +442,77 @@ mod tests {
             PyString::decode(r#""\ud83d\ude00""#).unwrap().points(),
             &[0x1f600]
         );
+    }
+    #[test]
+    fn try_os_round_trips_scalar_text() {
+        for text in ["", "plain/path", "ΟΣ/café", "emoji-\u{1f600}-end"] {
+            let py = PyString::from(text);
+            let os = py.try_to_os().unwrap();
+            assert_eq!(os, py.to_os());
+            assert_eq!(os, std::ffi::OsStr::new(text));
+            let back = PyString::try_from_os(&os).unwrap();
+            assert_eq!(back, py);
+            assert_eq!(PyString::from_os(&os), py);
+        }
+    }
+    #[cfg(windows)]
+    #[test]
+    fn try_os_preserves_isolated_surrogates_on_windows() {
+        use std::os::windows::ffi::{OsStrExt, OsStringExt};
+        for points in [
+            vec![0xd800],
+            vec![0xdfff],
+            vec![0xdc00, 0xd800],
+            vec![0x61, 0xd800, 0x62, 0x1f600, 0xdfff],
+        ] {
+            let py = PyString::from_points(points.clone()).unwrap();
+            let os = py.try_to_os().unwrap();
+            assert_eq!(os, py.to_os());
+            let back = PyString::try_from_os(&os).unwrap();
+            assert_eq!(back.points(), points.as_slice());
+            assert_eq!(PyString::from_os(&os), back);
+        }
+        let raw_wide = std::ffi::OsString::from_wide(&[0x61, 0xd83d, 0x62, 0xd83d, 0xde00]);
+        let decoded = PyString::try_from_os(&raw_wide).unwrap();
+        assert_eq!(decoded.points(), &[0x61, 0xd83d, 0x62, 0x1f600]);
+        let reencoded: Vec<u16> = decoded.try_to_os().unwrap().encode_wide().collect();
+        assert_eq!(reencoded, vec![0x61, 0xd83d, 0x62, 0xd83d, 0xde00]);
+    }
+    #[cfg(not(windows))]
+    #[test]
+    fn try_to_os_rejects_isolated_surrogates_on_non_windows() {
+        for unit in [0xd800, 0xdfff] {
+            let py = PyString::from_points(vec![0x61, unit, 0x62]).unwrap();
+            assert_eq!(
+                py.try_to_os(),
+                Err(OsConversionError::SurrogateOnNonWindows)
+            );
+        }
+    }
+    #[cfg(unix)]
+    #[test]
+    fn try_from_os_rejects_non_unicode_on_unix() {
+        use std::os::unix::ffi::OsStringExt;
+        let raw = std::ffi::OsString::from_vec(b"invalid-\xff-name".to_vec());
+        assert_eq!(
+            PyString::try_from_os(&raw),
+            Err(OsConversionError::NonUnicodeOsStr)
+        );
+    }
+    #[test]
+    fn os_conversion_error_formats_and_converts_to_string() {
+        let non_unicode = OsConversionError::NonUnicodeOsStr;
+        let surrogate = OsConversionError::SurrogateOnNonWindows;
+        assert_ne!(non_unicode, surrogate);
+        assert_eq!(
+            non_unicode.to_string(),
+            "non-Unicode OS path is outside this platform adapter"
+        );
+        assert_eq!(
+            String::from(surrogate),
+            "surrogate OS paths require Windows"
+        );
+        let err: &dyn std::error::Error = &non_unicode;
+        assert!(err.source().is_none());
     }
 }

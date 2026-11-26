@@ -96,8 +96,8 @@ watch/match callers and built-in ignore-case indicators. No caller receives a
 successful negative result for a refused operand. Tables are versioned source
 data, rather than a claim about future runtime Unicode versions.
 
-Patterns share engines by complete point sequence in a process-global
-**16-entry LRU**. This covers the audit built-ins plus common user expressions.
+Patterns share engines by complete point sequence in a bounded process-global
+**16-entry LRU** for common built-in and caller expressions.
 Eviction releases the cache reference; active handles retain their engines.
 Reconstructing an evicted pattern may compile again. The same tree compiles an
 ASCII-domain engine and a lazy full Unicode scalar engine, each once per
@@ -119,7 +119,10 @@ An auxiliary engine, compiled once on demand, rejects only the empty result at
 the retry position, allowing normal backtracking and preserving capture numbers.
 
 Windows paths preserve UTF-16 units; non-Windows OS-path conversion requires
-valid scalar UTF-8. The library performs no I/O or process invocation.
+valid scalar UTF-8. Prefer `PyString::try_from_os` and `PyString::try_to_os`
+(returning `Result<_, OsConversionError>`) at fallible boundaries; `from_os`
+and `to_os` remain as panicking convenience wrappers on non-Windows platforms.
+The library performs no I/O or process invocation.
 
 ```text
 cargo test --locked -j 8

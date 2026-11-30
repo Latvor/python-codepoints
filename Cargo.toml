@@ -10,3 +10,11 @@ fancy-regex = "=0.17.0"
 
 [dev-dependencies]
 regex-syntax = "=0.8.11"
+
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
+
+[profile.test]
+debug = "line-tables-only"
+incremental = false

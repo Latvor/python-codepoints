@@ -85,11 +85,7 @@ impl Node {
     }
     // One postorder admission/nullability walk. Closed groups contribute their
     // facts before any reference; parsing itself performs no nullability walk.
-    fn analyze(
-        &self,
-        ignore_case: bool,
-        groups: &mut [Option<(bool, usize)>],
-    ) -> Result<Analysis> {
+    fn analyze(&self, ignore_case: bool, groups: &mut [Option<(bool, usize)>]) -> Result<Analysis> {
         match self {
             Self::Empty
             | Self::Start(_)

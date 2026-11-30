@@ -48,7 +48,10 @@ fn range_tables_are_sorted_disjoint_coalesced_and_surrogate_free() {
         assert!(!table.is_empty(), "{name} must not be empty");
         let mut prev_end: Option<u32> = None;
         for &(start, end) in table {
-            assert!(start <= end, "{name}: reversed range ({start:#x}, {end:#x})");
+            assert!(
+                start <= end,
+                "{name}: reversed range ({start:#x}, {end:#x})"
+            );
             assert!(end <= MAX_CODEPOINT, "{name}: range exceeds Unicode max");
             assert!(
                 end < SURROGATE_START || start > SURROGATE_END,
@@ -74,7 +77,10 @@ fn special_folds_agree_with_pinned_regex_syntax_and_ascii_bridges() {
         assert!(pair[0] < pair[1], "SPECIAL_FOLDS must be strictly sorted");
     }
     for &point in special {
-        assert!(point > 127, "SPECIAL_FOLDS must only contain non-ASCII points");
+        assert!(
+            point > 127,
+            "SPECIAL_FOLDS must only contain non-ASCII points"
+        );
         assert!(
             char::from_u32(point).is_some(),
             "SPECIAL_FOLDS must not contain surrogates or out-of-range values"
@@ -95,10 +101,7 @@ fn special_folds_agree_with_pinned_regex_syntax_and_ascii_bridges() {
         if blocked.contains(&p) {
             continue;
         }
-        let filtered: Vec<u32> = class
-            .into_iter()
-            .filter(|q| !blocked.contains(q))
-            .collect();
+        let filtered: Vec<u32> = class.into_iter().filter(|q| !blocked.contains(q)).collect();
         if p < 128 {
             let b = p as u8;
             let expected = if b.is_ascii_alphabetic() {
@@ -179,7 +182,11 @@ fn ascii_and_cross_table_consistency() {
             assert!(!space(p));
             continue;
         }
-        assert_eq!(is_space, space(p), "SPACE table disagrees with space() at {p:#x}");
+        assert_eq!(
+            is_space,
+            space(p),
+            "SPACE table disagrees with space() at {p:#x}"
+        );
         if is_digit {
             assert!(is_word, "DIGIT point {p:#x} must also be in WORD");
         }

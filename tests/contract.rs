@@ -71,7 +71,12 @@ fn invalid_patterns_do_not_evict_cached_patterns() {
     for i in 1..16 {
         let _ = Regex::new(&format!("cache-preserve-{i}")).unwrap();
     }
-    for bad in ["[unterminated", "(?i", "a*?+", "(?:aa){9223372036854775808}"] {
+    for bad in [
+        "[unterminated",
+        "(?i",
+        "a*?+",
+        "(?:aa){9223372036854775808}",
+    ] {
         assert!(Regex::new(bad).is_err(), "{bad}");
     }
     let again = Regex::new("cache-preserve-0").unwrap();
@@ -86,9 +91,11 @@ fn parser_diagnostics_and_unclosed_braces_match_python_re() {
     let possessive = Regex::new("a++").unwrap_err();
     assert!(possessive.contains("possessive quantifier"), "{possessive}");
     let literal = Regex::new("{99999999999999999999999999x").unwrap();
-    assert!(literal
-        .is_match(&"{99999999999999999999999999x".into())
-        .unwrap());
+    assert!(
+        literal
+            .is_match(&"{99999999999999999999999999x".into())
+            .unwrap()
+    );
 }
 #[test]
 fn lone_surrogate_pattern_skips_ascii_engine_and_matches_correctly() {

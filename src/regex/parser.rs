@@ -20,7 +20,8 @@ pub(super) enum Node {
     Repeat(Box<Node>, usize, Option<usize>, bool),
     Backref(usize),
 }
-const MAX_REPEAT: usize = u32::MAX as usize;
+// Python reserves u32::MAX as the unbounded-repeat sentinel.
+const MAX_REPEAT: usize = (u32::MAX - 1) as usize;
 
 #[derive(Clone, Copy, Default)]
 struct Analysis {

@@ -5,7 +5,9 @@ boundaries. `PyString` stores the complete `Vec<u32>` sequence, including isolat
 surrogates. Equality, ordering and hashing use only that sequence. A UTF-8 view is
 available only for scalar-only strings; there is no replacement-character view
 or implicit string coercion. Slicing, lowercase and normalization helpers work
-on the stored point sequence; Windows paths use UTF-16 units.
+on the stored point sequence. Lowercasing uses Python 3.14's Unicode 16.0 data
+and final-sigma rules. Surrogates remain unchanged and break case context.
+Windows paths use UTF-16 units.
 
 JSON decoding follows Python's surrogate-pair rules: an escaped high surrogate
 immediately followed by an escaped low surrogate becomes one scalar. Isolated,
@@ -48,6 +50,8 @@ positive/negative lookahead, and positive/negative fixed-width lookbehind.
 Lookbehind containing a backreference is outside this subset. A global flag
 after pattern content, malformed escape, invalid range or invalid repetition
 returns an invalid-pattern error. Assertions retain their original text context.
+Explicit repetition counts must be below Python's reserved maximum of
+4,294,967,295.
 
 Extended, ASCII, locale, explicit Unicode-mode, disabled and scoped flags;
 named Unicode/property escapes; alternate/named backreferences; named, atomic,

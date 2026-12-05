@@ -3,6 +3,7 @@
 //! JSON decoding combines adjacent escaped high/low surrogates into one scalar,
 //! so quoting and decoding need not preserve every constructible point sequence.
 //! Isolated, reversed or separated units remain individual code points.
+mod lowercase;
 pub mod regex;
 mod unicode;
 use std::{
@@ -201,22 +202,12 @@ impl PyString {
             .map_or(0, |i| i + 1);
         self.slice(0..end)
     }
+    /// Apply Python 3.14 lowercase mapping, including contextual final sigma.
     pub fn lower(&self) -> Self {
-        // Surrogates are unchanged and break case context. Lowercase each scalar
-        // run together so contextual sigma is not reduced to per-scalar mapping.
-        let mut points = Vec::new();
-        let mut run = String::new();
-        for p in &self.points {
-            if let Some(c) = char::from_u32(*p) {
-                run.push(c)
-            } else {
-                points.extend(run.to_lowercase().chars().map(u32::from));
-                run.clear();
-                points.push(*p)
-            }
+        if let Some(text) = self.as_str().filter(|text| text.is_ascii()) {
+            return Self::from(text.to_ascii_lowercase());
         }
-        points.extend(run.to_lowercase().chars().map(u32::from));
-        Self::valid(points)
+        Self::valid(lowercase::lower(&self.points))
     }
     pub fn lines(&self) -> Vec<Self> {
         let mut out = Vec::new();

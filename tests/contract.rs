@@ -58,6 +58,42 @@ fn huge_and_nested_repeat_counts_return_errors_without_overflow() {
     }
 }
 #[test]
+fn python_repeat_sentinel_is_rejected_before_engine_compilation() {
+    for pattern in [
+        "a{4294967295}",
+        "a{4294967295,}",
+        "a{0,4294967295}",
+        "a{0004294967295}",
+    ] {
+        let error = Regex::new(pattern).unwrap_err();
+        assert!(
+            error.contains("repeat count too large"),
+            "{pattern}: {error}"
+        );
+    }
+}
+
+#[test]
+fn lowercase_uses_python_314_unicode_data() {
+    for (text, expected) in [
+        ("\u{a7ce}\u{a7d2}\u{16ea0}", "\u{a7ce}\u{a7d2}\u{16ea0}"),
+        ("\u{1c89}\u{10d50}\u{130}", "\u{1c8a}\u{10d70}i\u{307}"),
+        ("\u{a7ce}Σ", "\u{a7ce}σ"),
+        ("AΣ\u{16ea0}", "aς\u{16ea0}"),
+        ("A\u{301}Σ\u{301}B", "a\u{301}σ\u{301}b"),
+        ("A\u{301}Σ\u{301}", "a\u{301}ς\u{301}"),
+        ("\u{345}Σ", "\u{345}σ"),
+    ] {
+        assert_eq!(PyString::from(text).lower(), expected, "{text:?}");
+    }
+    let text = PyString::from_points(vec![0x41, 0xd800, 0x3a3, 0x41, 0x3a3, 0xdfff, 0x42]).unwrap();
+    assert_eq!(
+        text.lower().points(),
+        &[0x61, 0xd800, 0x3c3, 0x61, 0x3c2, 0xdfff, 0x62]
+    );
+}
+
+#[test]
 fn display_formats_lone_surrogates_without_panicking() {
     let scalar = PyString::from("plain text");
     assert_eq!(format!("{scalar}"), "plain text");

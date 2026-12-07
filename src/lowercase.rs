@@ -3,7 +3,7 @@
 //! Sigma suffix probes distinguish case-ignorable points and cased points.
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SigmaContext {
+pub(crate) enum SigmaContext {
     Cased,
     Ignorable,
     Uncased,
@@ -66,7 +66,7 @@ fn sigma_context(point: u32) -> SigmaContext {
 }
 
 // Inclusive ranges grouped by mapping stride and lowercase offset.
-const LOWERCASE_RANGES: &[(u32, u32, u32, i32)] = &[
+pub(crate) const LOWERCASE_RANGES: &[(u32, u32, u32, i32)] = &[
     (0x41, 0x5a, 1, 32),
     (0xc0, 0xd6, 1, 32),
     (0xd8, 0xde, 1, 32),
@@ -256,7 +256,7 @@ const LOWERCASE_RANGES: &[(u32, u32, u32, i32)] = &[
 ];
 
 // Effective context classes for the final-sigma rule.
-const SIGMA_CONTEXT_RANGES: &[(u32, u32, SigmaContext)] = &[
+pub(crate) const SIGMA_CONTEXT_RANGES: &[(u32, u32, SigmaContext)] = &[
     (0x27, 0x27, Ignorable),
     (0x2e, 0x2e, Ignorable),
     (0x3a, 0x3a, Ignorable),

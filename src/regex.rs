@@ -40,10 +40,79 @@ impl Captures {
         self.0.get(n).cloned().flatten()
     }
 }
+#[derive(Debug)]
+enum Alphabet {
+    Contiguous(u32),
+    Sparse(Box<[u32; 2048]>),
+}
+impl Alphabet {
+    fn select(occupied: &BTreeSet<u32>) -> Result<Self> {
+        for &(band_start, band_end) in &[(0xf0000u32, 0x10fffdu32), (0x40000u32, 0xdfffdu32)] {
+            let mut base = band_start;
+            while base + 2047 <= band_end {
+                if let Some(p) = occupied.range(base..base + 2048).next() {
+                    base = *p + 1;
+                } else {
+                    return Ok(Self::Contiguous(base));
+                }
+            }
+        }
+        // All 384 contiguous 2048-point windows across planes 15-16 and unassigned
+        // planes 4-13 are punctured; allocate 2048 free scalars in ascending order.
+        let mut table = Box::new([0u32; 2048]);
+        let mut filled = 0usize;
+        for &(band_start, band_end) in &[(0x40000u32, 0xdfffdu32), (0xf0000u32, 0x10fffdu32)] {
+            for p in band_start..=band_end {
+                if !occupied.contains(&p) {
+                    table[filled] = p;
+                    filled += 1;
+                    if filled == 2048 {
+                        return Ok(Self::Sparse(table));
+                    }
+                }
+            }
+        }
+        Err(unsupported("no collision-free scalar alphabet"))
+    }
+    fn map_surrogate(&self, p: u32) -> u32 {
+        let idx = (p - 0xd800) as usize;
+        match self {
+            Self::Contiguous(base) => base + idx as u32,
+            Self::Sparse(table) => table[idx],
+        }
+    }
+}
+fn format_pattern_spelling(points: &[u32]) -> String {
+    let mut out = String::with_capacity(points.len());
+    let mut backslashes = 0usize;
+    for &p in points {
+        if (0xd800..=0xdfff).contains(&p) {
+            if backslashes % 2 == 1 {
+                // `\` + lone surrogate escapes that surrogate as a literal point in
+                // parser::escape(); replace with `\U0000xxxx` so `as_str()` never
+                // collides with literal `\\uXXXX` and recompiles identically.
+                out.pop();
+                out.push_str(&format!(r"\U{p:08x}"));
+            } else {
+                out.push_str(&format!(r"\u{p:04x}"));
+            }
+            backslashes = 0;
+        } else {
+            let c = char::from_u32(p).expect("non-surrogate Unicode code point");
+            out.push(c);
+            if p == u32::from(b'\\') {
+                backslashes += 1;
+            } else {
+                backslashes = 0;
+            }
+        }
+    }
+    out
+}
 impl Engines {
     fn new(pattern: String) -> Result<Self> {
         Ok(Self {
-            engine: fancy_regex::Regex::new(&pattern).map_err(|e| invalid(&e.to_string()))?,
+            engine: fancy_regex::Regex::new(&pattern).map_err(|e| unsupported(&e.to_string()))?,
             pattern,
             nonempty: OnceLock::new(),
         })
@@ -52,7 +121,7 @@ impl Engines {
         self.nonempty
             .get_or_init(|| {
                 fancy_regex::Regex::new(&format!(r"(?:{})(?!\G)", self.pattern))
-                    .map_err(|e| invalid(&e.to_string()))
+                    .map_err(|e| unsupported(&e.to_string()))
             })
             .as_ref()
             .map_err(Clone::clone)
@@ -82,17 +151,22 @@ impl Regex {
                 "case-insensitive special-fold character in pattern",
             ));
         }
+        {
+            let mut cache = pattern_cache()
+                .lock()
+                .map_err(|_| unsupported("poisoned regex cache"))?;
+            if let Some(existing) = cache.get(pattern) {
+                return Ok(Self(existing));
+            }
+            cache.make_room();
+        }
         let pattern_has_lone = parsed.node.has_lone();
         let ascii = if pattern_has_lone {
             None
         } else {
             Some(Arc::new(Engines::new(compile(&parsed, None, true))?))
         };
-        let spelling = pattern
-            .points()
-            .iter()
-            .map(|p| char::from_u32(*p).map_or_else(|| format!(r"\u{p:04x}"), |c| c.to_string()))
-            .collect();
+        let spelling = format_pattern_spelling(pattern.points());
         let compiled = Arc::new(Compiled {
             pattern: spelling,
             parsed,
@@ -157,45 +231,53 @@ impl Regex {
         let mut points = Vec::new();
         self.0.parsed.node.literals(&mut points);
         occupied.extend(points);
-        let mut base = 0xf0000;
-        loop {
-            if base + 2047 > 0x10fffd {
-                return Err(unsupported("no collision-free scalar alphabet"));
+        let alphabet = Alphabet::select(&occupied)?;
+        let engine = match &alphabet {
+            Alphabet::Contiguous(base) => {
+                let cached = {
+                    let mut cache = self
+                        .0
+                        .translated
+                        .lock()
+                        .map_err(|_| unsupported("poisoned alphabet cache"))?;
+                    if let Some(engine) = cache.get(base) {
+                        Some(engine)
+                    } else {
+                        cache.make_room();
+                        None
+                    }
+                };
+                if let Some(engine) = cached {
+                    engine
+                } else {
+                    let built = Arc::new(Engines::new(compile(
+                        &self.0.parsed,
+                        Some(&alphabet),
+                        false,
+                    ))?);
+                    let mut cache = self
+                        .0
+                        .translated
+                        .lock()
+                        .map_err(|_| unsupported("poisoned alphabet cache"))?;
+                    if let Some(existing) = cache.get(base) {
+                        existing
+                    } else {
+                        cache.insert(*base, built.clone());
+                        built
+                    }
+                }
             }
-            if let Some(p) = occupied.range(base..base + 2048).next() {
-                base = *p + 1
-            } else {
-                break;
-            }
-        }
-        let cached = {
-            let mut cache = self
-                .0
-                .translated
-                .lock()
-                .map_err(|_| unsupported("poisoned alphabet cache"))?;
-            cache.get(&base)
-        };
-        let engine = if let Some(engine) = cached {
-            engine
-        } else {
-            let built = Arc::new(Engines::new(compile(&self.0.parsed, Some(base), false))?);
-            let mut cache = self
-                .0
-                .translated
-                .lock()
-                .map_err(|_| unsupported("poisoned alphabet cache"))?;
-            if let Some(existing) = cache.get(&base) {
-                existing
-            } else {
-                cache.insert(base, built.clone());
-                built
-            }
+            Alphabet::Sparse(_) => Arc::new(Engines::new(compile(
+                &self.0.parsed,
+                Some(&alphabet),
+                false,
+            ))?),
         };
         let encoded: String = text
             .points()
             .iter()
-            .map(|p| mapped(*p, Some(base)))
+            .map(|p| mapped(*p, Some(&alphabet)))
             .collect();
         f(&engine, &encoded)
     }
@@ -280,16 +362,16 @@ fn capture(c: &fancy_regex::Captures<'_>, offsets: &[usize], arity: usize) -> Ca
             .collect(),
     )
 }
-fn mapped(p: u32, base: Option<u32>) -> char {
+fn mapped(p: u32, alphabet: Option<&Alphabet>) -> char {
     char::from_u32(if (0xd800..=0xdfff).contains(&p) {
-        base.unwrap_or(0xf0000) + p - 0xd800
+        alphabet.map_or(0xf0000 + p - 0xd800, |a| a.map_surrogate(p))
     } else {
         p
     })
     .unwrap()
 }
-fn point(out: &mut String, p: u32, base: Option<u32>) {
-    out.push_str(&format!(r"\x{{{:x}}}", mapped(p, base) as u32))
+fn point(out: &mut String, p: u32, alphabet: Option<&Alphabet>) {
+    out.push_str(&format!(r"\x{{{:x}}}", mapped(p, alphabet) as u32))
 }
 fn category_ranges(c: char) -> Vec<(u32, u32)> {
     let ranges = match c.to_ascii_lowercase() {
@@ -315,7 +397,7 @@ fn category_ranges(c: char) -> Vec<(u32, u32)> {
         out
     }
 }
-fn ranges(out: &mut String, rs: &[(u32, u32)], neg: bool, base: Option<u32>, ascii: bool) {
+fn ranges(out: &mut String, rs: &[(u32, u32)], neg: bool, alphabet: Option<&Alphabet>, ascii: bool) {
     let mut body = String::new();
     for &(low, high) in rs {
         let high = if ascii { high.min(127) } else { high };
@@ -323,25 +405,58 @@ fn ranges(out: &mut String, rs: &[(u32, u32)], neg: bool, base: Option<u32>, asc
             if a > b {
                 continue;
             }
-            let spans = if let Some(base) = base {
-                vec![(a, b.min(base - 1)), (a.max(base + 2048), b)]
-            } else {
-                vec![(a, b)]
-            };
-            for (a, b) in spans {
-                if a <= b {
-                    body.push_str(&format!(r"\x{{{a:x}}}-\x{{{b:x}}}"))
+            match alphabet {
+                None => body.push_str(&format!(r"\x{{{a:x}}}-\x{{{b:x}}}")),
+                Some(Alphabet::Contiguous(base)) => {
+                    for (lo, hi) in [(a, b.min(*base - 1)), (a.max(*base + 2048), b)] {
+                        if lo <= hi {
+                            body.push_str(&format!(r"\x{{{lo:x}}}-\x{{{hi:x}}}"));
+                        }
+                    }
+                }
+                Some(Alphabet::Sparse(table)) => {
+                    let mut cur = a;
+                    let start_idx = table.partition_point(|&x| x < a);
+                    for &excluded in &table[start_idx..] {
+                        if excluded > b {
+                            break;
+                        }
+                        if cur < excluded {
+                            body.push_str(&format!(r"\x{{{cur:x}}}-\x{{{:x}}}", excluded - 1));
+                        }
+                        cur = excluded + 1;
+                    }
+                    if cur <= b {
+                        body.push_str(&format!(r"\x{{{cur:x}}}-\x{{{b:x}}}"));
+                    }
                 }
             }
         }
-        if let Some(base) = base {
+        if let Some(alphabet) = alphabet {
             let (a, b) = (low.max(0xd800), high.min(0xdfff));
             if a <= b {
-                body.push_str(&format!(
-                    r"\x{{{:x}}}-\x{{{:x}}}",
-                    base + a - 0xd800,
-                    base + b - 0xd800
-                ))
+                match alphabet {
+                    Alphabet::Contiguous(base) => body.push_str(&format!(
+                        r"\x{{{:x}}}-\x{{{:x}}}",
+                        base + a - 0xd800,
+                        base + b - 0xd800
+                    )),
+                    Alphabet::Sparse(table) => {
+                        let slice = &table[(a - 0xd800) as usize..=(b - 0xd800) as usize];
+                        let mut run_lo = slice[0];
+                        let mut run_hi = slice[0];
+                        for &pt in &slice[1..] {
+                            if pt == run_hi + 1 {
+                                run_hi = pt;
+                            } else {
+                                body.push_str(&format!(r"\x{{{run_lo:x}}}-\x{{{run_hi:x}}}"));
+                                run_lo = pt;
+                                run_hi = pt;
+                            }
+                        }
+                        body.push_str(&format!(r"\x{{{run_lo:x}}}-\x{{{run_hi:x}}}"));
+                    }
+                }
             }
         }
     }
@@ -356,17 +471,17 @@ fn ranges(out: &mut String, rs: &[(u32, u32)], neg: bool, base: Option<u32>, asc
         out.push(']')
     }
 }
-fn compile(parsed: &Parsed, base: Option<u32>, ascii: bool) -> String {
+fn compile(parsed: &Parsed, alphabet: Option<&Alphabet>, ascii: bool) -> String {
     let mut out = String::new();
     if parsed.flags.i {
         out.push_str("(?i)")
     }
-    emit(&mut out, &parsed.node, base, ascii);
+    emit(&mut out, &parsed.node, alphabet, ascii);
     out
 }
-fn category(out: &mut String, c: char, base: Option<u32>, ascii: bool) {
+fn category(out: &mut String, c: char, alphabet: Option<&Alphabet>, ascii: bool) {
     out.push_str("(?-i:");
-    ranges(out, &category_ranges(c), false, base, ascii);
+    ranges(out, &category_ranges(c), false, alphabet, ascii);
     out.push(')');
 }
 fn class(
@@ -374,11 +489,11 @@ fn class(
     negative: bool,
     literals: &[(u32, u32)],
     categories: &[char],
-    base: Option<u32>,
+    alphabet: Option<&Alphabet>,
     ascii: bool,
 ) {
     if categories.is_empty() {
-        ranges(out, literals, negative, base, ascii);
+        ranges(out, literals, negative, alphabet, ascii);
         return;
     }
     // A class unions literal folding with case-invariant category predicates.
@@ -386,24 +501,24 @@ fn class(
     out.push_str(if negative { "(?!(?:" } else { "(?:" });
     let mut branch = false;
     if !literals.is_empty() {
-        ranges(out, literals, false, base, ascii);
+        ranges(out, literals, false, alphabet, ascii);
         branch = true;
     }
     for c in categories {
         if branch {
             out.push('|')
         }
-        category(out, *c, base, ascii);
+        category(out, *c, alphabet, ascii);
         branch = true;
     }
     out.push_str(if negative { "))(?s:.)" } else { ")" });
 }
-fn emit(out: &mut String, n: &Node, base: Option<u32>, ascii: bool) {
+fn emit(out: &mut String, n: &Node, alphabet: Option<&Alphabet>, ascii: bool) {
     match n {
         Node::Empty => (),
-        Node::Point(p) => point(out, *p, base),
-        Node::Category(c) => category(out, *c, base, ascii),
-        Node::Class(neg, rs, categories) => class(out, *neg, rs, categories, base, ascii),
+        Node::Point(p) => point(out, *p, alphabet),
+        Node::Category(c) => category(out, *c, alphabet, ascii),
+        Node::Class(neg, rs, categories) => class(out, *neg, rs, categories, alphabet, ascii),
         Node::Any(s) => out.push_str(if *s { r"(?s:.)" } else { "." }),
         Node::Start(m) => out.push_str(if *m { r"(?m:^)" } else { r"\A" }),
         Node::End(m) => out.push_str(if *m { r"(?=\n|\z)" } else { r"(?:\z|(?=\n\z))" }),
@@ -412,7 +527,7 @@ fn emit(out: &mut String, n: &Node, base: Option<u32>, ascii: bool) {
         Node::Boundary(positive) => {
             out.push_str("(?-i:");
             let mut word = String::new();
-            ranges(&mut word, unicode::WORD, false, base, ascii);
+            ranges(&mut word, unicode::WORD, false, alphabet, ascii);
             out.push_str(&if *positive {
                 format!("(?:(?<={word})(?!{word})|(?<!{word})(?={word}))")
             } else {
@@ -423,7 +538,7 @@ fn emit(out: &mut String, n: &Node, base: Option<u32>, ascii: bool) {
         Node::Sequence(ns) => {
             out.push_str("(?:");
             for n in ns {
-                emit(out, n, base, ascii)
+                emit(out, n, alphabet, ascii)
             }
             out.push(')')
         }
@@ -433,24 +548,24 @@ fn emit(out: &mut String, n: &Node, base: Option<u32>, ascii: bool) {
                 if i > 0 {
                     out.push('|')
                 }
-                emit(out, n, base, ascii)
+                emit(out, n, alphabet, ascii)
             }
             out.push(')')
         }
         Node::Group(_, n) => {
             out.push('(');
-            emit(out, n, base, ascii);
+            emit(out, n, alphabet, ascii);
             out.push(')')
         }
         Node::Look(kind, n) => {
             out.push('(');
             out.push_str(kind);
-            emit(out, n, base, ascii);
+            emit(out, n, alphabet, ascii);
             out.push(')')
         }
         Node::Repeat(n, a, b, lazy) => {
             out.push_str("(?:");
-            emit(out, n, base, ascii);
+            emit(out, n, alphabet, ascii);
             out.push(')');
             out.push_str(&match b {
                 Some(b) if a == b => format!("{{{a}}}"),
@@ -572,6 +687,29 @@ mod tests {
         for i in 0..48 {
             Regex::new(&format!("bounded-cache-{i}")).unwrap();
             assert!(pattern_cache().lock().unwrap().len() <= 16)
+        }
+    }
+    #[test]
+    fn miss_evicts_lru_before_compile_releases_ref() {
+        let mut cache = Lru::<u32, Arc<u32>, 2>::default();
+        let a = Arc::new(10);
+        let b = Arc::new(20);
+        cache.insert(1, a.clone());
+        cache.insert(2, b.clone());
+        assert_eq!(Arc::strong_count(&a), 2);
+        // Simulate a miss path: make_room() releases the cached Arc before compiling.
+        assert!(cache.get(&3).is_none());
+        cache.make_room();
+        assert_eq!(cache.len(), 1);
+        assert_eq!(Arc::strong_count(&a), 1);
+        // Also verify Alphabet::select picks plane 4 when planes 15-16 are punctured.
+        let mut occ = BTreeSet::new();
+        for k in 0..64 {
+            occ.insert(0xf0000 + 2048 * k);
+        }
+        match Alphabet::select(&occ).unwrap() {
+            Alphabet::Contiguous(base) => assert_eq!(base, 0x40000),
+            other => panic!("expected plane-4 contiguous window, got {other:?}"),
         }
     }
 }

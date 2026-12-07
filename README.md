@@ -53,10 +53,14 @@ returns an invalid-pattern error. Assertions retain their original text context.
 Explicit repetition counts must be below Python's reserved maximum of
 4,294,967,295.
 
-Extended, ASCII, locale, explicit Unicode-mode, disabled and scoped flags;
-named Unicode/property escapes; alternate/named backreferences; named, atomic,
-conditional and comment groups; possessive quantifiers; and variable-width
-lookbehind are refused explicitly with their feature named. This is a bounded
+Extended, ASCII, explicit Unicode-mode and scoped flags;
+named Unicode escapes (`\N{...}`); named, atomic, conditional and comment groups;
+possessive quantifiers; and backend compilation/resource limits return
+`unsupported code-point regex` errors with their feature named. CPython-invalid
+syntax — including locale flags on string patterns (`(?L)`), global disabled
+flags without a scope (`(?-i)`), invalid escapes (`\p`, `\P`, `\k`, `\g`),
+variable-width lookbehind, malformed escapes, invalid ranges and invalid
+repetitions — returns `invalid code-point regex` errors. This is a bounded
 dialect, not a pass-through for arbitrary backend syntax. Backend compilation,
 resource and backtracking errors also return `Result`, never a negative match.
 Patterns longer than 16,384 code points or nested beyond 128 groups are explicitly
@@ -110,12 +114,23 @@ ASCII subjects avoids building large Unicode boundary tables on ordinary
 commands. This changes no fold behavior on admitted inputs; non-ASCII/ASCII
 fold bridges are among the generated refusals. Scalar text uses its compiled
 engine on its UTF-8 cache directly. Only a pattern or subject with a lone unit invokes the
-collision-free alphabet allocator. A per-pattern **two-entry alphabet LRU**
-retains the common unused private-use band and a band shifted by real
-private-use text while bounding retained Unicode engine entries. Hits promote
-entries; misses evict the least recently used entry before compilation.
-Translated engines are cached by alphabet;
+collision-free alphabet allocator. It first selects the lowest collision-free
+contiguous 2,048-point window in planes 15–16 (`U+F0000..=U+10FFFD`) and then
+in unassigned planes 4–13 (`U+40000..=U+DFFFD`), caching contiguous bases in a
+per-pattern **two-entry alphabet LRU**; if all 384 contiguous windows are
+occupied, a one-shot sparse allocator collects 2,048 free scalars across planes
+4–13 and 15–16, refusing only when fewer than 2,048 free scalars remain across
+all 786,430 points in those bands. Hits promote entries; misses evict the least
+recently used entry before engine compilation (without holding the cache lock
+during compilation). Translated engines are cached by alphabet;
 original scalars and U+FFFD remain distinct. Exhausted alphabets return errors.
+`Regex::as_str()` renders lone surrogates as `\uxxxx` (or `\U0000xxxx` when
+escaped by an immediately preceding odd run of `\`) so distinct patterns do not
+collide with `\\uXXXX` and recompiling `as_str()` reproduces match behavior.
+The `regex-syntax = "=0.8.11"` runtime dependency pins the simple-fold engine
+to Unicode 16.0.0 (matching CPython 3.14) across consumer lockfiles; table
+digests and fold-orbit witnesses are verified in `tests/unicode_tables.rs` and
+`tests/lowercase_tables.rs`.
 Results use code-point ranges. Both all-match APIs remain because audit needs
 them for path and URL evidence. They follow Python's `finditer` advance rule:
 after an empty match, a nonempty match at that same position is still eligible.

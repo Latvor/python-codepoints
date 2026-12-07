@@ -49,7 +49,11 @@ impl Node {
                 let w = ns.first()?.width()?;
                 ns.iter().all(|n| n.width() == Some(w)).then_some(w)
             }
-            Self::Repeat(n, a, Some(b), _) if a == b => n.width()?.checked_mul(*a),
+            Self::Repeat(n, a, b, _) => match (n.width(), b) {
+                (Some(0), _) => Some(0),
+                (Some(w), Some(b)) if a == b => w.checked_mul(*a),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -228,23 +232,35 @@ impl Parsed {
         };
         while p.peek() == Some(40) && p.at(1) == Some(63) && p.at(2).is_some_and(is_flag) {
             p.i += 2;
+            let mut saw_minus = false;
+            let mut saw_unsupported_flag = false;
+            let mut saw_locale = false;
             while let Some(c) = p.peek().filter(|c| is_flag(*c)) {
                 match c {
-                    105 => p.flags.i = true,
-                    109 => p.flags.m = true,
-                    115 => p.flags.s = true,
-                    _ => {
-                        return Err(unsupported(
-                            "extended, ASCII, locale, Unicode or disabled flags",
-                        ));
-                    }
-                };
+                    105 if !saw_minus => p.flags.i = true,
+                    109 if !saw_minus => p.flags.m = true,
+                    115 if !saw_minus => p.flags.s = true,
+                    45 => saw_minus = true,
+                    76 => saw_locale = true,
+                    _ => saw_unsupported_flag = true,
+                }
                 p.i += 1;
             }
+            if saw_locale {
+                return Err(invalid("locale flag invalid for string pattern"));
+            }
             match p.take() {
-                Some(41) => (),
+                Some(41) => {
+                    if saw_minus {
+                        return Err(invalid("missing : for disabled flags"));
+                    }
+                    if saw_unsupported_flag {
+                        return Err(unsupported("extended, ASCII or Unicode flags"));
+                    }
+                }
+                Some(58) => return Err(unsupported("scoped or disabled flags")),
                 None => return Err(invalid("missing )")),
-                Some(_) => return Err(unsupported("scoped or disabled flags")),
+                Some(_) => return Err(invalid("unknown flag or missing )")),
             }
         }
         let node = p.alternative()?;
@@ -457,11 +473,8 @@ impl Parser<'_> {
                 }
                 Node::Backref(n)
             }
-            78 | 112 | 80 | 107 | 103 => {
-                return Err(unsupported(
-                    "named Unicode, Unicode property or alternate backreference escape",
-                ));
-            }
+            78 => return Err(unsupported("named Unicode escape")),
+            112 | 80 | 107 | 103 => return Err(invalid("bad escape")),
             c if c < 128 && (c as u8).is_ascii_alphanumeric() => return Err(invalid("bad escape")),
             _ => Node::Point(c),
         };

@@ -124,7 +124,7 @@ impl Node {
                         facts
                             .max_min_bytes
                             .checked_add(child.max_min_bytes)
-                            .ok_or_else(|| invalid("repeat count too large"))?
+                            .ok_or_else(|| unsupported("repeat count too large"))?
                     } else {
                         facts.max_min_bytes.max(child.max_min_bytes)
                     };
@@ -175,15 +175,17 @@ impl Node {
                 if facts.nullable {
                     return Err(unsupported("nullable repetition body"));
                 }
+                // Legal counts whose product overflows the byte estimate are a
+                // resource refusal; the parser rejects reserved and reversed counts.
                 let min_bytes = facts
                     .max_min_bytes
                     .checked_mul(*min)
-                    .ok_or_else(|| invalid("repeat count too large"))?;
+                    .ok_or_else(|| unsupported("repeat count too large"))?;
                 if let Some(m) = max {
                     let _ = facts
                         .max_min_bytes
                         .checked_mul(*m)
-                        .ok_or_else(|| invalid("repeat count too large"))?;
+                        .ok_or_else(|| unsupported("repeat count too large"))?;
                 }
                 Ok(Analysis {
                     nullable: *min == 0 || facts.nullable,

@@ -58,6 +58,41 @@ fn huge_and_nested_repeat_counts_return_errors_without_overflow() {
     }
 }
 #[test]
+fn legal_counts_overflowing_the_byte_bound_are_unsupported() {
+    // Both public constructors, with the second spelling built from scalars.
+    let both = |pat: &str| {
+        let points = PyString::from_points(pat.chars().map(u32::from).collect()).unwrap();
+        [Regex::new(pat), Regex::new_points(&points)]
+    };
+    // CPython accepts every count; only the provider's checked estimate overflows.
+    for pat in [
+        "((?:aa){2000000000}){2000000000}",
+        "(?:a{4294967294}){1,4294967294}",
+        "(?:(?:aa){2000000000}){1000000000}(?:(?:aa){2000000000}){1000000000}",
+    ] {
+        for result in both(pat) {
+            let err = result.unwrap_err();
+            assert!(
+                err.starts_with("unsupported code-point regex: repeat count too large"),
+                "{pat}: {err}"
+            );
+        }
+    }
+    // Reserved and oversized counts, reversed intervals and oversized lookbehinds.
+    for pat in [
+        "a{4294967295}",
+        "(?:aa){4294967296}",
+        "((?:aa){1000000000}){10000000000}",
+        "a{4,3}",
+        "(?<=(?:a{65536}){65536})",
+    ] {
+        for result in both(pat) {
+            let err = result.unwrap_err();
+            assert!(err.starts_with("invalid code-point regex:"), "{pat}: {err}");
+        }
+    }
+}
+#[test]
 fn python_repeat_sentinel_is_rejected_before_engine_compilation() {
     for pattern in [
         "a{4294967295}",

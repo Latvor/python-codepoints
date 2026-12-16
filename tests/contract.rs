@@ -244,3 +244,64 @@ fn surrogate_alphabet_survives_64_and_384_punctured_windows() {
             .is_empty()
     );
 }
+
+#[test]
+fn later_scoped_groups_are_unsupported_without_losing_invalid_syntax() {
+    // Both public constructors, with the second spelling built from scalars.
+    let both = |pat: &str| {
+        let points = PyString::from_points(pat.chars().map(u32::from).collect()).unwrap();
+        [Regex::new(pat), Regex::new_points(&points)]
+    };
+    // CPython-valid scoped groups, leading or after pattern content.
+    for pat in [
+        "(?i:a)",
+        "a(?i:b)",
+        "(?-i:a)",
+        "a(?-i:b)",
+        "a(?im:b)",
+        "(?:a|(?s-i:b))",
+        "a(?i:(?m:b))",
+        "a(?m:b)(c)\\1",
+        "a(?i:b)(?<=a{4294967294}a)",
+    ] {
+        for result in both(pat) {
+            let err = result.unwrap_err();
+            assert!(
+                err.starts_with("unsupported code-point regex: scoped or disabled flags"),
+                "{pat}: {err}"
+            );
+        }
+    }
+    // CPython-invalid: malformed flag headers, misplaced global flags, invalid
+    // syntax inside or after a later scoped group, and lookbehinds wider than
+    // CPython's compiler admits.
+    for pat in [
+        "a(?i)b",
+        "(?-i)a",
+        "a(?L:b)",
+        "(?-:a)",
+        "a(?-:b)",
+        "(?i-i:a)",
+        "a(?i-i:b)",
+        "(?-a:a)",
+        "(?au:a)",
+        "a(?au:b)",
+        "a(?i:b)[",
+        "a(?x:b)[",
+        "a(?i:(?P<n>b))[",
+        "a(?i:b)(?<!(?:a{65536}){65536})",
+        "a(?i:b)(?<=(?:a{65536}){65536})",
+        "a(?i:b)(?<=a{4294967294}aa)",
+        "(?<=a{4294967294}aa)",
+    ] {
+        for result in both(pat) {
+            let err = result.unwrap_err();
+            assert!(err.starts_with("invalid code-point regex:"), "{pat}: {err}");
+        }
+    }
+    for pat in ["(?i)ab", "a(?:b)", "(?i)(?ms)a"] {
+        for result in both(pat) {
+            assert!(result.is_ok(), "{pat}: {result:?}");
+        }
+    }
+}

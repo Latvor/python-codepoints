@@ -215,6 +215,7 @@ struct Parser<'a> {
     closed: Vec<usize>,
     literals: Vec<u32>,
     depth: usize,
+    scoped: bool,
 }
 impl Parsed {
     pub fn new(pattern: &PyString) -> Result<Self> {
@@ -229,43 +230,39 @@ impl Parsed {
             closed: Vec::new(),
             literals: Vec::new(),
             depth: 0,
+            scoped: false,
         };
-        while p.peek() == Some(40) && p.at(1) == Some(63) && p.at(2).is_some_and(is_flag) {
-            p.i += 2;
-            let mut saw_minus = false;
-            let mut saw_unsupported_flag = false;
-            let mut saw_locale = false;
-            while let Some(c) = p.peek().filter(|c| is_flag(*c)) {
-                match c {
-                    105 if !saw_minus => p.flags.i = true,
-                    109 if !saw_minus => p.flags.m = true,
-                    115 if !saw_minus => p.flags.s = true,
-                    45 => saw_minus = true,
-                    76 => saw_locale = true,
-                    _ => saw_unsupported_flag = true,
+        while let (Some(40), Some(63), Some(first)) =
+            (p.peek(), p.at(1), p.at(2).filter(|c| is_flag(*c)))
+        {
+            p.i += 3;
+            match p.flag_header(first)? {
+                FlagHeader::Global(on) if on & !(FLAG_I | FLAG_M | FLAG_S) != 0 => {
+                    return Err(unsupported("extended, ASCII or Unicode flags"));
                 }
-                p.i += 1;
-            }
-            if saw_locale {
-                return Err(invalid("locale flag invalid for string pattern"));
-            }
-            match p.take() {
-                Some(41) => {
-                    if saw_minus {
-                        return Err(invalid("missing : for disabled flags"));
-                    }
-                    if saw_unsupported_flag {
-                        return Err(unsupported("extended, ASCII or Unicode flags"));
-                    }
+                FlagHeader::Global(on) => {
+                    p.flags.i |= on & FLAG_I != 0;
+                    p.flags.m |= on & FLAG_M != 0;
+                    p.flags.s |= on & FLAG_S != 0;
                 }
-                Some(58) => return Err(unsupported("scoped or disabled flags")),
-                None => return Err(invalid("missing )")),
-                Some(_) => return Err(invalid("unknown flag or missing )")),
+                FlagHeader::Scoped(_) => return Err(unsupported("scoped or disabled flags")),
             }
         }
-        let node = p.alternative()?;
+        let node = match p.alternative() {
+            // Another unsupported construct stopped the parse after a later scoped
+            // group, so CPython validity is unknown and the position error stands.
+            Err(e) if p.scoped && e.starts_with(&unsupported("")) => {
+                return Err(misplaced_flags());
+            }
+            node => node?,
+        };
         if p.i != p.p.len() {
             return Err(invalid("unbalanced parenthesis"));
+        }
+        // The whole pattern parsed with CPython's checks, so a later scoped group
+        // is valid syntax.
+        if p.scoped {
+            return Err(unsupported("scoped or disabled flags"));
         }
         node.analyze(p.flags.i, &mut vec![None; p.groups + 1])?;
         Ok(Self {
@@ -276,8 +273,37 @@ impl Parsed {
         })
     }
 }
+fn misplaced_flags() -> String {
+    invalid("global flags not at the start of the expression (scoped flags unsupported)")
+}
+// CPython's inline flag letters; `a`, `u` and `L` select the pattern type.
+const FLAG_I: u8 = 1;
+const FLAG_M: u8 = 2;
+const FLAG_S: u8 = 4;
+const FLAG_X: u8 = 8;
+const FLAG_L: u8 = 64;
+const TYPE_FLAGS: u8 = 16 | 32 | FLAG_L;
+fn flag_bit(c: u32) -> Option<u8> {
+    Some(match c {
+        105 => FLAG_I,
+        109 => FLAG_M,
+        115 => FLAG_S,
+        120 => FLAG_X,
+        97 => 16,
+        117 => 32,
+        76 => FLAG_L,
+        _ => return None,
+    })
+}
 fn is_flag(c: u32) -> bool {
-    matches!(c, 105 | 109 | 115 | 120 | 97 | 117 | 76 | 45)
+    c == 45 || flag_bit(c).is_some()
+}
+// An inline flag header, validated as CPython validates a str pattern.
+enum FlagHeader {
+    // `(?flags)`, with the enabled flags.
+    Global(u8),
+    // `(?flags:` or `(?flags-flags:`, with the enabled flags.
+    Scoped(u8),
 }
 impl Parser<'_> {
     fn peek(&self) -> Option<u32> {
@@ -292,6 +318,49 @@ impl Parser<'_> {
             self.i += 1
         }
         p
+    }
+    // Reads the header after `(?` and its first flag or `-` through the closing
+    // `)` or `:`. Validity does not depend on position; the caller decides
+    // whether a global header is admitted where it stands.
+    fn flag_header(&mut self, first: u32) -> Result<FlagHeader> {
+        let mut on = 0;
+        let mut next = Some(first);
+        while let Some(bit) = next.and_then(flag_bit) {
+            if bit == FLAG_L {
+                return Err(invalid("locale flag invalid for string pattern"));
+            }
+            on |= bit;
+            if bit & TYPE_FLAGS != 0 && on & TYPE_FLAGS != bit {
+                return Err(invalid("flags 'a', 'u' and 'L' are incompatible"));
+            }
+            next = self.take();
+        }
+        match next {
+            Some(41) => return Ok(FlagHeader::Global(on)),
+            Some(58) => return Ok(FlagHeader::Scoped(on)),
+            Some(45) => (),
+            None => return Err(invalid("missing )")),
+            Some(_) => return Err(invalid("unknown flag or missing )")),
+        }
+        let mut off = 0;
+        next = self.take();
+        if next.and_then(flag_bit).is_none() {
+            return Err(invalid("missing flag"));
+        }
+        while let Some(bit) = next.and_then(flag_bit) {
+            if bit & TYPE_FLAGS != 0 {
+                return Err(invalid("cannot turn off flags 'a', 'u' and 'L'"));
+            }
+            off |= bit;
+            next = self.take();
+        }
+        if next != Some(58) {
+            return Err(invalid("missing : for disabled flags"));
+        }
+        if on & off != 0 {
+            return Err(invalid("flag turned on and off"));
+        }
+        Ok(FlagHeader::Scoped(on))
     }
     fn alternative(&mut self) -> Result<Node> {
         let mut out = vec![self.sequence()?];
@@ -360,11 +429,12 @@ impl Parser<'_> {
                         _ => return Err(unsupported("named groups or unknown group extension")),
                     })
                 }
-                Some(c) if is_flag(c) => {
-                    return Err(invalid(
-                        "global flags not at the start of the expression (scoped flags unsupported)",
-                    ));
-                }
+                Some(c) if is_flag(c) => match self.flag_header(c)? {
+                    // A verbose scope changes its body's syntax, which this parser
+                    // cannot check, so the position error stands.
+                    FlagHeader::Scoped(on) if on & FLAG_X == 0 => self.scoped = true,
+                    _ => return Err(misplaced_flags()),
+                },
                 _ => {
                     return Err(unsupported(
                         "group extension (named/atomic/conditional/comment groups)",
@@ -390,8 +460,15 @@ impl Parser<'_> {
             if kind.starts_with("?<") && n.has_backref() {
                 return Err(unsupported("backreference in lookbehind"));
             }
-            if kind.starts_with("?<") && n.width().is_none() {
-                return Err(invalid("look-behind requires fixed-width pattern"));
+            if kind.starts_with("?<") {
+                match n.width() {
+                    None => return Err(invalid("look-behind requires fixed-width pattern")),
+                    // CPython's compiler refuses a lookbehind wider than its MAXCODE.
+                    Some(w) if w > u32::MAX as usize => {
+                        return Err(invalid("looks too much behind"));
+                    }
+                    Some(_) => (),
+                }
             }
             Ok(Node::Look(kind, Box::new(n)))
         } else {

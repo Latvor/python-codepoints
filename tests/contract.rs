@@ -525,3 +525,55 @@ fn width_checks_visit_each_branch_once() {
         }
     }
 }
+#[test]
+fn named_escapes_check_syntax_around_unknown_names() {
+    let both = |pat: &str| {
+        let points = PyString::from_points(pat.chars().map(u32::from).collect()).unwrap();
+        [Regex::new(pat), Regex::new_points(&points)]
+    };
+    // CPython accepts these; the named escape, or an earlier scope, is refused.
+    for (pat, feature) in [
+        ("\\N{DIGIT ONE}", "named Unicode escape"),
+        ("\\N{digit one}", "named Unicode escape"),
+        ("[\\N{LINE FEED}]", "named Unicode escape"),
+        ("[\\N{DIGIT ONE}-a]", "named Unicode escape"),
+        ("(?<=\\N{DIGIT ONE}|b)", "named Unicode escape"),
+        ("\\N{DIGIT ONE}(?i:b)", "named Unicode escape"),
+        ("(?i:b)\\N{DIGIT ONE}", "scoped or disabled flags"),
+    ] {
+        for result in both(pat) {
+            let err = result.unwrap_err();
+            assert_eq!(
+                err,
+                format!("unsupported code-point regex: {feature}"),
+                "{pat}"
+            );
+        }
+    }
+    // Malformed escapes, names outside the Unicode name alphabet, and invalid
+    // syntax after a name, whether or not the name exists.
+    for pat in [
+        "\\N",
+        "\\Nx",
+        "\\N{",
+        "\\N{}",
+        "\\N{A",
+        "[\\N]",
+        "\\N{x_y}",
+        "\\N{ DIGIT ONE}",
+        "\\N{DIGIT  ONE}",
+        "\\N{A\\}B}",
+        "[\\d-\\N{DIGIT ONE}]",
+        "[\\N{DIGIT ONE}-\\d]",
+        "\\N{DIGIT ONE}{3,2}",
+        "\\N{DIGIT ONE}(?i)",
+        "(?<=\\N{DIGIT ONE}|bb)",
+        "(?i:b)\\N{DIGIT ONE}[",
+        "(?i:b)\\N{NOT A UNICODE NAME}[",
+    ] {
+        for result in both(pat) {
+            let err = result.unwrap_err();
+            assert!(err.starts_with("invalid code-point regex:"), "{pat}: {err}");
+        }
+    }
+}

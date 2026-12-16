@@ -59,10 +59,17 @@ possessive quantifiers; and backend compilation/resource limits return
 `unsupported code-point regex` errors with their feature named. CPython-invalid
 syntax — including locale flags on string patterns (`(?L)`), global disabled
 flags without a scope (`(?-i)`), invalid escapes (`\p`, `\P`, `\k`, `\g`),
-variable-width lookbehind, malformed escapes, invalid ranges and invalid
-repetitions — returns `invalid code-point regex` errors. This is a bounded
-dialect, not a pass-through for arbitrary backend syntax. Backend compilation,
-resource and backtracking errors also return `Result`, never a negative match.
+variable-width lookbehind, malformed escapes, undefined character names,
+invalid ranges and invalid repetitions — returns `invalid code-point regex`
+errors. Character names are judged as CPython 3.14.4 judges them against Unicode
+16.0.0: names, aliases and algorithmic Hangul, CJK and Tangut names must resolve
+to one code point, which then takes part in range and width checks. A lone
+backslash ending the pattern right after `\N` or the closing brace is reported
+first, as CPython's one-token read-ahead reports it. `tools/unicode_names.py`
+regenerates the packed name tables from CPython 3.14.4's
+`Modules/unicodename_db.h`. This is a bounded dialect, not a pass-through for
+arbitrary backend syntax. Backend compilation, resource and backtracking errors
+also return `Result`, never a negative match.
 Patterns longer than 16,384 code points or nested beyond 128 groups are explicitly
 refused before engine construction.
 
@@ -147,3 +154,13 @@ The library performs no I/O or process invocation.
 cargo test --locked -j 8
 cargo clippy --locked --all-targets -- -D warnings
 ```
+
+The character-name tables `src/regex/names_dawg.bin` and
+`src/regex/names_points.bin` are derived from CPython 3.14.4's
+`Modules/unicodename_db.h`, which CPython generates from the Unicode Character
+Database 16.0.0, and `src/regex/names.rs` ports CPython's name lookup.
+`src/regex/NAMES_NOTICE.txt` summarizes the changes. It and
+`src/regex/LICENSE-CPYTHON.txt` (CPython 3.14.4's license, including the PSF
+License Agreement) and `src/regex/LICENSE-UNICODE.txt` (the Unicode License V3
+copyright and permission notice) must accompany every copy of the tables,
+including builds that embed them.

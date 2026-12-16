@@ -577,3 +577,164 @@ fn named_escapes_check_syntax_around_unknown_names() {
         }
     }
 }
+
+#[test]
+fn named_escapes_resolve_python_3_14_unicode_16_names() {
+    let both = |pat: &str| {
+        let points = PyString::from_points(pat.chars().map(u32::from).collect()).unwrap();
+        [Regex::new(pat), Regex::new_points(&points)]
+    };
+    let expect = |pat: &str, want: &str| {
+        for result in both(pat) {
+            assert_eq!(result.unwrap_err(), want, "{pat}");
+        }
+    };
+    let named = "unsupported code-point regex: named Unicode escape";
+    let undefined = "invalid code-point regex: undefined character name";
+    // Explicit, alias, corrected, case-folded and algorithmic single-point names.
+    for name in [
+        "DIGIT ONE",
+        "digit one",
+        "LINE FEED",
+        "lf",
+        "NUL",
+        "BYTE ORDER MARK",
+        "LATIN CAPITAL LETTER GHA",
+        "CJK COMPATIBILITY IDEOGRAPH-F900",
+        "HANGUL SYLLABLE GA",
+        "hangul syllable ggag",
+        "HANGUL SYLLABLE HIH",
+        "CJK UNIFIED IDEOGRAPH-4E00",
+        "cjk unified ideograph-4e00",
+        "CJK UNIFIED IDEOGRAPH-323AF",
+        "TANGUT IDEOGRAPH-18D08",
+        "tangut ideograph-17000",
+    ] {
+        expect(&format!("\\N{{{name}}}"), named);
+        expect(&format!("[\\N{{{name}}}]"), named);
+    }
+    // Named sequences, names added after Unicode 16, malformed algorithmic
+    // names, inexact separators and names past CPython's length limit.
+    let long = "A".repeat(257);
+    for name in [
+        "KEYCAP DIGIT ONE",
+        "BERIA ERFE CAPITAL LETTER ARKAB",
+        "CJK UNIFIED IDEOGRAPH-323B0",
+        "CJK UNIFIED IDEOGRAPH-04E00",
+        "CJK UNIFIED IDEOGRAPH-+4E00",
+        "CJK UNIFIED IDEOGRAPH-17000",
+        "TANGUT IDEOGRAPH-187F8",
+        "TANGUT IDEOGRAPH-18D09",
+        "TANGUT IDEOGRAPH-4E00",
+        "HANGUL SYLLABLE GAX",
+        "DIGIT ON",
+        "DIGIT  ONE",
+        " DIGIT ONE",
+        "X_Y",
+        "NOT A UNICODE NAME",
+        &long,
+    ] {
+        expect(&format!("\\N{{{name}}}"), undefined);
+        expect(&format!("[\\N{{{name}}}]"), undefined);
+    }
+    // The name is judged before later syntax and earlier refusals.
+    for pat in [
+        "\\N{NOT A UNICODE NAME}{3,2}",
+        "\\N{NOT A UNICODE NAME}(?i)",
+        "(?i:b)\\N{NOT A UNICODE NAME}",
+        "a(?i:b)\\N{NOT A UNICODE NAME}[",
+        "(?<=\\N{NOT A UNICODE NAME}|aa)",
+        "[a-\\N{NOT A UNICODE NAME}]",
+        "[\\N{KEYCAP DIGIT ONE}-a]",
+    ] {
+        expect(pat, undefined);
+    }
+    // Resolved points are ordered as range endpoints and counted in widths.
+    for pat in [
+        "[\\N{DIGIT ONE}-a]",
+        "[\\N{DIGIT ONE}-1]",
+        "[\\N{LF}-\\N{LF}]",
+        "[a-\\N{CJK UNIFIED IDEOGRAPH-4E00}]",
+        "(?<=\\N{CJK UNIFIED IDEOGRAPH-4E00}|a)",
+    ] {
+        expect(pat, named);
+    }
+    for pat in [
+        "[a-\\N{DIGIT ONE}]",
+        "[2-\\N{DIGIT ONE}]",
+        "[\\N{CJK UNIFIED IDEOGRAPH-4E00}-a]",
+        "[\\N{HANGUL SYLLABLE HIH}-\\N{HANGUL SYLLABLE GA}]",
+    ] {
+        expect(pat, "invalid code-point regex: bad character range");
+    }
+    expect(
+        "(?<=\\N{LF}|aa)",
+        "invalid code-point regex: look-behind requires fixed-width pattern",
+    );
+    // An earlier scope keeps its refusal; later invalid syntax still wins.
+    expect(
+        "a(?i:b)\\N{DIGIT ONE}",
+        "unsupported code-point regex: scoped or disabled flags",
+    );
+    expect(
+        "a(?i:b)\\N{DIGIT ONE}[",
+        "invalid code-point regex: unterminated character set",
+    );
+}
+
+#[test]
+fn named_escapes_keep_cpython_read_ahead_precedence() {
+    let both = |pat: &str| {
+        let points = PyString::from_points(pat.chars().map(u32::from).collect()).unwrap();
+        [Regex::new(pat), Regex::new_points(&points)]
+    };
+    let end = "invalid code-point regex: bad escape (end of pattern)";
+    let undefined = "invalid code-point regex: undefined character name";
+    let unterminated = "invalid code-point regex: unterminated character set";
+    let named = "unsupported code-point regex: named Unicode escape";
+    // CPython reads the token after the closing brace before it looks the name
+    // up, so only a lone final backslash right there outranks the name.
+    let mut cases = Vec::new();
+    for name in ["KEYCAP DIGIT ONE", "NOT A UNICODE NAME", "X_Y"] {
+        for open in ["", "["] {
+            let escape = format!("{open}\\N{{{name}}}");
+            cases.push((format!("{escape}\\"), end));
+            for tail in ["a\\", "[", "]", ")\\", "\\\\"] {
+                cases.push((format!("{escape}{tail}"), undefined));
+            }
+        }
+    }
+    for (tail, plain, class) in [
+        ("\\", end, end),
+        ("a\\", end, end),
+        ("[", unterminated, unterminated),
+        ("]", named, named),
+    ] {
+        cases.push((format!("\\N{{DIGIT ONE}}{tail}"), plain));
+        cases.push((format!("[\\N{{DIGIT ONE}}{tail}"), class));
+    }
+    for (pat, want) in [
+        ("\\N\\", end),
+        ("[\\N\\", end),
+        ("\\N{\\", end),
+        ("\\N{}\\", end),
+        ("\\N{}", "invalid code-point regex: missing character name"),
+        ("\\Nx\\", "invalid code-point regex: missing {"),
+        ("[a-\\N{DIGIT ONE}\\", end),
+        (
+            "[a-\\N{DIGIT ONE}]\\",
+            "invalid code-point regex: bad character range",
+        ),
+        ("\\N{CJK UNIFIED IDEOGRAPH-323B0}\\", end),
+        ("\\N{CJK UNIFIED IDEOGRAPH-323B0}a\\", undefined),
+        ("(?i:b)\\N{KEYCAP DIGIT ONE}\\", end),
+        ("a(?i:b)\\N{NOT A UNICODE NAME}a\\", undefined),
+    ] {
+        cases.push((pat.to_string(), want));
+    }
+    for (pat, want) in &cases {
+        for result in both(pat) {
+            assert_eq!(result.unwrap_err(), *want, "{pat}");
+        }
+    }
+}

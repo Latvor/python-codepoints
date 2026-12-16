@@ -1,5 +1,6 @@
 //! A parsed, explicitly bounded Python regex dialect, with reusable engines.
 mod cache;
+mod names;
 mod parser;
 use crate::{PyString, unicode};
 use cache::Lru;

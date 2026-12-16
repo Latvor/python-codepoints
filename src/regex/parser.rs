@@ -226,9 +226,6 @@ struct Parser<'a> {
     lookbehind: Option<usize>,
     // Backreferences parsed so far.
     backrefs: usize,
-    // The refusal fixed at the first named escape whose name cannot be judged;
-    // later syntax is still checked.
-    verdict: Option<String>,
 }
 impl Parsed {
     pub fn new(pattern: &PyString) -> Result<Self> {
@@ -249,7 +246,6 @@ impl Parsed {
             names: Vec::new(),
             lookbehind: None,
             backrefs: 0,
-            verdict: None,
         };
         loop {
             let (Some(40), Some(63), Some(first)) =
@@ -281,11 +277,8 @@ impl Parsed {
         if p.i != p.p.len() {
             return Err(invalid("unbalanced parenthesis"));
         }
-        // The whole pattern parsed with CPython's checks, so a refusal fixed by a
-        // named escape, or else the first deferred refusal, is the result.
-        if let Some(verdict) = p.verdict {
-            return Err(verdict);
-        }
+        // The whole pattern parsed with CPython's checks, so the first deferred
+        // refusal is the result.
         if let Some((refusal, _)) = p.pending {
             return Err(refusal);
         }
@@ -401,50 +394,50 @@ impl<'a> Parser<'a> {
             self.pending = Some((refusal, fallback));
         }
     }
-    // Refuses a construct this parser cannot check past, keeping a refusal fixed
-    // by an earlier named escape or else any earlier construct's fallback.
+    // Refuses a construct this parser cannot check past, keeping any earlier
+    // construct's fallback.
     fn undecided(&mut self, refusal: String) -> String {
-        if let Some(verdict) = self.verdict.take() {
-            return verdict;
-        }
         self.pending
             .take()
             .map_or(refusal, |(_, fallback)| fallback)
     }
-    // `\N{name}`, after the `N`. The braces are checked as CPython checks them.
-    // CPython then looks the name up in its Unicode database, which this parser
-    // does not carry: a name outside the Unicode name alphabet cannot be found,
-    // and any other name fixes the refusal while later syntax is still checked.
+    // `\N{name}`, after the `N`, checked as CPython 3.14.4's parser checks it:
+    // the braces, then a name that resolves to one code point. The escape stays
+    // unsupported, but its point takes part in later checks such as range order.
     fn named_escape(&mut self) -> Result<Node> {
+        self.read_ahead()?;
         if self.take() != Some(123) {
             return Err(invalid("missing {"));
         }
         let start = self.i;
         let end = loop {
             match self.token()? {
-                Some(125) if self.i - 1 > start => break self.i - 1,
-                Some(125) => return Err(invalid("missing character name")),
+                Some(125) => break self.i - 1,
                 Some(_) => (),
                 None if self.i > start => return Err(invalid("missing }, unterminated name")),
                 None => return Err(invalid("missing character name")),
             }
         };
-        let name = &self.p[start..end];
-        let letter =
-            |c: &u32| *c < 128 && ((*c as u8).is_ascii_alphanumeric() || matches!(*c, 32 | 45));
-        if !name.iter().all(letter)
-            || name.first() == Some(&32)
-            || name.last() == Some(&32)
-            || name.windows(2).any(|w| w == [32, 32])
-        {
-            return Err(invalid("undefined character name"));
+        self.read_ahead()?;
+        if end == start {
+            return Err(invalid("missing character name"));
         }
-        if self.verdict.is_none() {
-            let verdict = self.undecided(unsupported("named Unicode escape"));
-            self.verdict = Some(verdict);
+        let point = super::names::lookup(&self.p[start..end])
+            .ok_or_else(|| invalid("undefined character name"))?;
+        self.defer(
+            unsupported("named Unicode escape"),
+            unsupported("named Unicode escape"),
+        );
+        Ok(Node::Point(point))
+    }
+    // CPython's tokenizer reads one token ahead, so a lone backslash ending the
+    // pattern is reported as soon as the token before it is consumed, ahead of
+    // any check on that token.
+    fn read_ahead(&self) -> Result<()> {
+        if self.peek() == Some(92) && self.i + 1 == self.p.len() {
+            return Err(invalid("bad escape (end of pattern)"));
         }
-        // Stands for the unknown point: one code point wide and never compiled.
-        Ok(Node::Any(true))
+        Ok(())
     }
     // Takes one CPython token: a backslash pairs with the point after it.
     fn token(&mut self) -> Result<Option<u32>> {
@@ -798,19 +791,12 @@ impl<'a> Parser<'a> {
                         );
                         parts.push((a, b))
                     }
-                    // A named endpoint's order cannot be judged.
-                    (Node::Any(_), Node::Point(_) | Node::Any(_))
-                    | (Node::Point(_), Node::Any(_)) => {
-                        return Err(self.undecided(unsupported("named Unicode escape")));
-                    }
                     _ => return Err(invalid("bad character range")),
                 }
             } else {
                 match n {
                     Node::Point(p) => parts.push((p, p)),
                     Node::Category(c) => categories.push(c),
-                    // A named escape, refused before compilation.
-                    Node::Any(_) => (),
                     _ => unreachable!(),
                 }
             }

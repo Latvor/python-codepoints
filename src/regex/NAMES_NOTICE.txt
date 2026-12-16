@@ -1,0 +1,29 @@
+Character-name tables for regex named Unicode escapes
+
+names_dawg.bin and names_points.bin in this directory are derived from
+Modules/unicodename_db.h of CPython 3.14.4 (tag v3.14.4, git blob
+acc85cb0b4ef3c1bb9783f59ef304f97dbbb077c), which CPython's
+Tools/unicode/makeunicodedata.py generates from the Unicode Character Database
+16.0.0. names.rs ports the name lookup of CPython 3.14.4's
+Modules/unicodedata.c, and tools/unicode_names.py regenerates both tables from
+that header.
+
+CPython: Copyright (c) 2001 Python Software Foundation; All Rights Reserved.
+LICENSE-CPYTHON.txt is the LICENSE file of CPython 3.14.4 (git blob
+20cf39097c68baa17cc566b64e76d34ebf034044), including the PSF License Agreement
+for Python 3.14.
+
+Unicode Character Database: LICENSE-UNICODE.txt is the Unicode License V3
+copyright and permission notice, as CPython's Doc/license.rst reproduces it.
+
+Changes made to the CPython material:
+- names_dawg.bin is the packed_name_dawg array, byte for byte.
+- names_points.bin stores dawg_pos_to_codepoint as one little-endian 24-bit
+  code point per graph position. Alias positions are replaced by the code point
+  that name_aliases gives them, and named-sequence positions by FFFFFF.
+- The derived-name ranges, prefixes and Hangul jamo names are copied into
+  names.rs.
+- names.rs reimplements the lookup in Rust. It compares names ignoring ASCII
+  case, refuses names over 256 bytes, derives Hangul syllable, CJK unified and
+  Tangut ideograph names, and walks the packed graph. It returns one code point
+  or none, so a named sequence is undefined, as Lib/re/_parser.py treats it.

@@ -340,3 +340,188 @@ fn later_scoped_groups_are_unsupported_without_losing_invalid_syntax() {
         }
     }
 }
+
+#[test]
+fn unsupported_constructs_do_not_hide_invalid_syntax() {
+    // Both public constructors, with the second spelling built from scalars.
+    let both = |pat: &str| {
+        let points = PyString::from_points(pat.chars().map(u32::from).collect()).unwrap();
+        [Regex::new(pat), Regex::new_points(&points)]
+    };
+    // CPython-valid scoped groups combined with verbose syntax or other
+    // unsupported constructs, leading or later.
+    for pat in [
+        "(?x:b)",
+        "(?i:(?P<n>b))",
+        "(?i)a(?x:b)",
+        "a(?i:(?P<n>b))",
+        "a(?i:(?x: c ))",
+        "a(?i:b)(?P<n>c)",
+        "a(?i:b)(?x:c)",
+        "a(?i:b)(x)(?<=\\1)",
+        "a(?i:b)++",
+        "a(?i:b)c++",
+        "a(?x:b)",
+    ] {
+        for result in both(pat) {
+            let err = result.unwrap_err();
+            assert!(
+                err.starts_with("unsupported code-point regex: scoped or disabled flags"),
+                "{pat}: {err}"
+            );
+        }
+    }
+    // Other unsupported constructs that CPython accepts.
+    for pat in [
+        "(a)(?<=\\1)b",
+        "(?P<n>a)(?P=n)",
+        "(?>a)",
+        "a(?#c)*b",
+        "(?#c)(?i)a",
+        "a++",
+    ] {
+        for result in both(pat) {
+            let err = result.unwrap_err();
+            assert!(
+                err.starts_with("unsupported code-point regex:"),
+                "{pat}: {err}"
+            );
+        }
+    }
+    // CPython-invalid syntax inside or after an unsupported construct, and
+    // malformed group extensions.
+    for pat in [
+        "(?i:(?P<n>b))[",
+        "(?i:[)",
+        "(?s:a)(?m)b",
+        "(?x:b)[",
+        "a(?i:b)(?P<n>c)[",
+        "a(?i:b)c++[",
+        "a(?x:[)",
+        "(?i:b)(?<=a{4294967294}aa)",
+        "(?<=(a)\\1)",
+        "(a*)(?<=\\1)b",
+        "(?P<n>a)(?P=m)",
+        "(?P<1a>x)",
+        "(?P<n>a)(?P<n>b)",
+        "(?<n>a)",
+        "(?q)",
+        "(?",
+        "a*(?#c)*",
+        "(?#c",
+        "a+++",
+        "(?>a)[",
+    ] {
+        for result in both(pat) {
+            let err = result.unwrap_err();
+            assert!(err.starts_with("invalid code-point regex:"), "{pat}: {err}");
+        }
+    }
+}
+#[test]
+fn exact_zero_repetitions_keep_lookbehinds_fixed_width() {
+    let both = |pat: &str| {
+        let points = PyString::from_points(pat.chars().map(u32::from).collect()).unwrap();
+        [Regex::new(pat), Regex::new_points(&points)]
+    };
+    for look in ["(?<=", "(?<!"] {
+        // Zero repetitions consume nothing even when the child varies, so
+        // CPython accepts these; a deferred refusal still decides them.
+        for body in ["(?:a|bb){0}", "(?:a|bb){0,0}", "(?:a?){0}", "(?:a){0}"] {
+            for prefix in ["(?i:a)", "(?x:b)", "(?P<n>a)", "(?>a)", "a++", "(?#x)"] {
+                let pat = format!("{prefix}{look}{body})");
+                for result in both(&pat) {
+                    let err = result.unwrap_err();
+                    assert!(
+                        err.starts_with("unsupported code-point regex:"),
+                        "{pat}: {err}"
+                    );
+                }
+            }
+        }
+        let pat = format!("((?:a|bb){{0}}){look}\\1)");
+        for result in both(&pat) {
+            let err = result.unwrap_err();
+            assert_eq!(
+                err, "unsupported code-point regex: backreference in lookbehind",
+                "{pat}"
+            );
+        }
+        // Without a refusal they compile and match as in CPython.
+        let positive = look == "(?<=";
+        for (pat, text, found) in [
+            (format!("{look}(?:a|bb){{0}})b"), "ab", 1..2),
+            (format!("x{look}(?:a|bb){{,0}}x)b"), "xb", 0..2),
+        ] {
+            let expected = if positive { vec![found] } else { vec![] };
+            for result in both(&pat) {
+                let regex = result.unwrap();
+                assert_eq!(regex.find_all(&text.into()).unwrap(), expected, "{pat}");
+            }
+        }
+        // Positive counts of a variable child and excessive widths stay invalid.
+        let fixed = "look-behind requires fixed-width pattern";
+        for (pat, reason) in [
+            (format!("{look}(?:a|bb){{1}})"), fixed),
+            (format!("{look}(?:a|bb){{0,1}})"), fixed),
+            (format!("(?i:a){look}(?:a?){{1}})"), fixed),
+            (format!("(a|bb){look}\\1)"), fixed),
+            (
+                format!("a++{look}(?:a|bb){{0}}a{{4294967294}}aa)"),
+                "looks too much behind",
+            ),
+        ] {
+            for result in both(&pat) {
+                let err = result.unwrap_err();
+                assert_eq!(err, format!("invalid code-point regex: {reason}"), "{pat}");
+            }
+        }
+    }
+}
+#[test]
+fn width_checks_visit_each_branch_once() {
+    let both = |pat: &str| {
+        let points = PyString::from_points(pat.chars().map(u32::from).collect()).unwrap();
+        [Regex::new(pat), Regex::new_points(&points)]
+    };
+    let nested = |open: &str, depth: usize, first: &str| {
+        format!("{}{first}{}", open.repeat(depth), "|b)".repeat(depth))
+    };
+    // Revisiting a first branch or a closed group's body doubles the work at
+    // each level, so these finish only when a width query visits each node
+    // once. The engine refuses the deeper nesting, which CPython accepts.
+    for (depth, compiles) in [(30, true), (120, false)] {
+        for pat in [
+            nested("(", depth, "a"),
+            format!("(?<={})", nested("(?:", depth, "a")),
+            format!("(?<!{})", nested("(", depth, "a")),
+        ] {
+            for result in both(&pat) {
+                if compiles {
+                    assert!(result.unwrap().is_match(&"ab".into()).unwrap(), "{pat}");
+                } else {
+                    let err = result.unwrap_err();
+                    assert!(
+                        err.starts_with("unsupported code-point regex:"),
+                        "{pat}: {err}"
+                    );
+                }
+            }
+        }
+    }
+    // Closed groups keep their recorded widths, known or unknown.
+    for (pat, expected) in [
+        (
+            format!("{}(?<=\\1)", nested("(", 30, "a")),
+            "unsupported code-point regex: backreference in lookbehind",
+        ),
+        (
+            format!("(?<={})", nested("(", 30, "a|bb")),
+            "invalid code-point regex: look-behind requires fixed-width pattern",
+        ),
+    ] {
+        for result in both(&pat) {
+            assert_eq!(result.unwrap_err(), expected, "{pat}");
+        }
+    }
+}

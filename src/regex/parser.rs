@@ -31,7 +31,10 @@ struct Analysis {
     max_min_bytes: usize,
 }
 impl Node {
-    pub fn width(&self) -> Option<usize> {
+    // Fixed width in code points. A capture group or backreference takes the
+    // width recorded in `refs` when its group closed, indexed by group number,
+    // so each query visits a node at most once and stops at closed groups.
+    pub fn width(&self, refs: &[Option<usize>]) -> Option<usize> {
         match self {
             Self::Empty
             | Self::Start(_)
@@ -41,20 +44,23 @@ impl Node {
             | Self::Boundary(_)
             | Self::Look(..) => Some(0),
             Self::Point(_) | Self::Category(_) | Self::Class(..) | Self::Any(_) => Some(1),
-            Self::Group(_, n) => n.width(),
             Self::Sequence(ns) => ns
                 .iter()
-                .try_fold(0usize, |sum, n| sum.checked_add(n.width()?)),
+                .try_fold(0usize, |sum, n| sum.checked_add(n.width(refs)?)),
             Self::Alternative(ns) => {
-                let w = ns.first()?.width()?;
-                ns.iter().all(|n| n.width() == Some(w)).then_some(w)
+                // The first branch sets the width the others must match.
+                let (first, rest) = ns.split_first()?;
+                let w = first.width(refs)?;
+                rest.iter().all(|n| n.width(refs) == Some(w)).then_some(w)
             }
-            Self::Repeat(n, a, b, _) => match (n.width(), b) {
+            // Exactly zero repetitions consume nothing, whatever the child.
+            Self::Repeat(_, _, Some(0), _) => Some(0),
+            Self::Repeat(n, a, b, _) => match (n.width(refs), b) {
                 (Some(0), _) => Some(0),
                 (Some(w), Some(b)) if a == b => w.checked_mul(*a),
                 _ => None,
             },
-            _ => None,
+            Self::Group(g, _) | Self::Backref(g) => refs.get(*g).copied().flatten(),
         }
     }
     pub fn literals(&self, out: &mut Vec<u32>) {
@@ -79,14 +85,6 @@ impl Node {
         let mut points = Vec::new();
         self.literals(&mut points);
         points.iter().any(|p| (0xd800..=0xdfff).contains(p))
-    }
-    fn has_backref(&self) -> bool {
-        match self {
-            Self::Backref(..) => true,
-            Self::Sequence(ns) | Self::Alternative(ns) => ns.iter().any(Self::has_backref),
-            Self::Group(_, n) | Self::Look(_, n) | Self::Repeat(n, ..) => n.has_backref(),
-            _ => false,
-        }
     }
     // One postorder admission/nullability walk. Closed groups contribute their
     // facts before any reference; parsing itself performs no nullability walk.
@@ -217,7 +215,17 @@ struct Parser<'a> {
     closed: Vec<usize>,
     literals: Vec<u32>,
     depth: usize,
-    scoped: bool,
+    // The first unsupported construct whose syntax is still checked, and the
+    // refusal that stands if a later construct cannot be checked.
+    pending: Option<(String, String)>,
+    verbose: bool,
+    // Fixed widths of closed groups, by group number.
+    widths: Vec<Option<usize>>,
+    names: Vec<(&'a [u32], usize)>,
+    // Groups opened before the outermost enclosing lookbehind.
+    lookbehind: Option<usize>,
+    // Backreferences parsed so far.
+    backrefs: usize,
 }
 impl Parsed {
     pub fn new(pattern: &PyString) -> Result<Self> {
@@ -232,39 +240,47 @@ impl Parsed {
             closed: Vec::new(),
             literals: Vec::new(),
             depth: 0,
-            scoped: false,
+            pending: None,
+            verbose: false,
+            widths: vec![None],
+            names: Vec::new(),
+            lookbehind: None,
+            backrefs: 0,
         };
-        while let (Some(40), Some(63), Some(first)) =
-            (p.peek(), p.at(1), p.at(2).filter(|c| is_flag(*c)))
-        {
+        loop {
+            let (Some(40), Some(63), Some(first)) =
+                (p.skip()?, p.at(1), p.at(2).filter(|c| is_flag(*c)))
+            else {
+                break;
+            };
+            let start = p.i;
             p.i += 3;
             match p.flag_header(first)? {
                 FlagHeader::Global(on) if on & !(FLAG_I | FLAG_M | FLAG_S) != 0 => {
-                    return Err(unsupported("extended, ASCII or Unicode flags"));
+                    return Err(p.undecided(unsupported("extended, ASCII or Unicode flags")));
                 }
                 FlagHeader::Global(on) => {
                     p.flags.i |= on & FLAG_I != 0;
                     p.flags.m |= on & FLAG_M != 0;
                     p.flags.s |= on & FLAG_S != 0;
                 }
-                FlagHeader::Scoped(_) => return Err(unsupported("scoped or disabled flags")),
+                // Parsed as an ordinary group; its refusal stands if a later
+                // construct cannot be checked.
+                FlagHeader::Scoped(..) => {
+                    p.defer(scoped_flags(), scoped_flags());
+                    p.i = start;
+                    break;
+                }
             }
         }
-        let node = match p.alternative() {
-            // Another unsupported construct stopped the parse after a later scoped
-            // group, so CPython validity is unknown and the position error stands.
-            Err(e) if p.scoped && e.starts_with(&unsupported("")) => {
-                return Err(misplaced_flags());
-            }
-            node => node?,
-        };
+        let node = p.alternative()?;
         if p.i != p.p.len() {
             return Err(invalid("unbalanced parenthesis"));
         }
-        // The whole pattern parsed with CPython's checks, so a later scoped group
-        // is valid syntax.
-        if p.scoped {
-            return Err(unsupported("scoped or disabled flags"));
+        // The whole pattern parsed with CPython's checks, so the first deferred
+        // refusal is the result.
+        if let Some((refusal, _)) = p.pending {
+            return Err(refusal);
         }
         node.analyze(p.flags.i, &mut vec![None; p.groups + 1])?;
         Ok(Self {
@@ -277,6 +293,12 @@ impl Parsed {
 }
 fn misplaced_flags() -> String {
     invalid("global flags not at the start of the expression (scoped flags unsupported)")
+}
+fn scoped_flags() -> String {
+    unsupported("scoped or disabled flags")
+}
+fn extension() -> String {
+    unsupported("group extension (named/atomic/conditional/comment groups)")
 }
 // CPython's inline flag letters; `a`, `u` and `L` select the pattern type.
 const FLAG_I: u8 = 1;
@@ -304,10 +326,10 @@ fn is_flag(c: u32) -> bool {
 enum FlagHeader {
     // `(?flags)`, with the enabled flags.
     Global(u8),
-    // `(?flags:` or `(?flags-flags:`, with the enabled flags.
-    Scoped(u8),
+    // `(?flags:` or `(?flags-flags:`, with the enabled and disabled flags.
+    Scoped(u8, u8),
 }
-impl Parser<'_> {
+impl<'a> Parser<'a> {
     fn peek(&self) -> Option<u32> {
         self.p.get(self.i).copied()
     }
@@ -339,7 +361,7 @@ impl Parser<'_> {
         }
         match next {
             Some(41) => return Ok(FlagHeader::Global(on)),
-            Some(58) => return Ok(FlagHeader::Scoped(on)),
+            Some(58) => return Ok(FlagHeader::Scoped(on, 0)),
             Some(45) => (),
             None => return Err(invalid("missing )")),
             Some(_) => return Err(invalid("unknown flag or missing )")),
@@ -362,7 +384,100 @@ impl Parser<'_> {
         if on & off != 0 {
             return Err(invalid("flag turned on and off"));
         }
-        Ok(FlagHeader::Scoped(on))
+        Ok(FlagHeader::Scoped(on, off))
+    }
+    // Notes an unsupported construct whose syntax is still checked to the end of
+    // the pattern. The first one is the result; its fallback is the refusal
+    // reported if a later construct cannot be checked.
+    fn defer(&mut self, refusal: String, fallback: String) {
+        if self.pending.is_none() {
+            self.pending = Some((refusal, fallback));
+        }
+    }
+    // Refuses a construct this parser cannot check past, keeping any earlier
+    // construct's fallback.
+    fn undecided(&mut self, refusal: String) -> String {
+        self.pending
+            .take()
+            .map_or(refusal, |(_, fallback)| fallback)
+    }
+    // Takes one CPython token: a backslash pairs with the point after it.
+    fn token(&mut self) -> Result<Option<u32>> {
+        let c = self.take();
+        if c == Some(92) && self.take().is_none() {
+            return Err(invalid("bad escape (end of pattern)"));
+        }
+        Ok(c)
+    }
+    // Consumes what CPython's item loop passes over without producing an item:
+    // verbose whitespace and comments, and comment groups. Returns the next point.
+    fn skip(&mut self) -> Result<Option<u32>> {
+        loop {
+            match self.peek() {
+                Some(9..=13 | 32) if self.verbose => self.i += 1,
+                Some(35) if self.verbose => while self.token()?.is_some_and(|c| c != 10) {},
+                Some(40) if self.at(1) == Some(63) && self.at(2) == Some(35) => {
+                    self.i += 3;
+                    while self.token()? != Some(41) {
+                        if self.peek().is_none() {
+                            return Err(invalid("missing ), unterminated comment"));
+                        }
+                    }
+                    self.defer(extension(), extension());
+                }
+                next => return Ok(next),
+            }
+        }
+    }
+    // Reads a group name through `end` as CPython's tokenizer does and judges it
+    // as str.isidentifier() would. None is a non-ASCII name it cannot judge.
+    fn group_name(&mut self, end: u32) -> Result<Option<&'a [u32]>> {
+        let p = self.p;
+        let start = self.i;
+        let mut escaped = false;
+        loop {
+            match self.token()? {
+                None => return Err(invalid("missing group name or terminator")),
+                Some(c) if c == end => break,
+                Some(92) => escaped = true,
+                Some(_) => (),
+            }
+        }
+        let name = &p[start..self.i - 1];
+        let bad = |(k, &c): (usize, &u32)| {
+            c < 128
+                && !(c == 95
+                    || (c as u8).is_ascii_alphabetic()
+                    || (k > 0 && (c as u8).is_ascii_digit()))
+        };
+        if name.is_empty() || escaped || name.iter().enumerate().any(bad) {
+            return Err(invalid("bad character in group name"));
+        }
+        Ok(name.iter().all(|&c| c < 128).then_some(name))
+    }
+    // `(?P=name)`, checked as CPython checks it.
+    fn named_reference(&mut self) -> Result<Node> {
+        let number = self
+            .group_name(41)?
+            .and_then(|name| self.names.iter().find(|(n, _)| *n == name))
+            .map(|&(_, g)| g)
+            .ok_or_else(|| invalid("unknown group name"))?;
+        if !self.closed.contains(&number) {
+            return Err(invalid("cannot refer to an open group"));
+        }
+        self.check_lookbehind_reference(number)?;
+        self.defer(extension(), extension());
+        self.depth -= 1;
+        self.backrefs += 1;
+        Ok(Node::Backref(number))
+    }
+    fn check_lookbehind_reference(&self, number: usize) -> Result<()> {
+        if self.lookbehind.is_some_and(|before| number > before) {
+            return Err(invalid(
+                "cannot refer to group defined in the same lookbehind subpattern",
+            ));
+        }
+        Ok(())
     }
     fn alternative(&mut self) -> Result<Node> {
         let mut out = vec![self.sequence()?];
@@ -378,7 +493,7 @@ impl Parser<'_> {
     }
     fn sequence(&mut self) -> Result<Node> {
         let mut out = Vec::new();
-        while self.peek().is_some_and(|c| c != 41 && c != 124) {
+        while self.skip()?.is_some_and(|c| c != 41 && c != 124) {
             let n = self.atom()?;
             out.push(self.quantify(n)?)
         }
@@ -413,10 +528,14 @@ impl Parser<'_> {
     fn group(&mut self) -> Result<Node> {
         self.depth += 1;
         if self.depth > 128 {
-            return Err(unsupported("group nesting exceeds 128"));
+            return Err(self.undecided(unsupported("group nesting exceeds 128")));
         }
         let mut capture = true;
         let mut look = None;
+        let mut name = None;
+        let verbose = self.verbose;
+        let lookbehind = self.lookbehind;
+        let backrefs = self.backrefs;
         if self.peek() == Some(63) {
             self.i += 1;
             capture = false;
@@ -428,24 +547,48 @@ impl Parser<'_> {
                     look = Some(match self.take() {
                         Some(61) => "?<=",
                         Some(33) => "?<!",
-                        _ => return Err(unsupported("named groups or unknown group extension")),
-                    })
+                        _ => return Err(invalid("unknown extension ?<")),
+                    });
+                    if self.lookbehind.is_none() {
+                        self.lookbehind = Some(self.groups);
+                    }
                 }
                 Some(c) if is_flag(c) => match self.flag_header(c)? {
-                    // A verbose scope changes its body's syntax, which this parser
-                    // cannot check, so the position error stands.
-                    FlagHeader::Scoped(on) if on & FLAG_X == 0 => self.scoped = true,
-                    _ => return Err(misplaced_flags()),
+                    FlagHeader::Global(_) => return Err(misplaced_flags()),
+                    FlagHeader::Scoped(on, off) => {
+                        self.defer(scoped_flags(), misplaced_flags());
+                        self.verbose = (verbose || on & FLAG_X != 0) && off & FLAG_X == 0;
+                    }
                 },
-                _ => {
-                    return Err(unsupported(
-                        "group extension (named/atomic/conditional/comment groups)",
-                    ));
-                }
+                Some(80) => match self.take() {
+                    Some(60) => {
+                        let Some(n) = self.group_name(62)? else {
+                            return Err(self.undecided(extension()));
+                        };
+                        if self.names.iter().any(|(other, _)| *other == n) {
+                            return Err(invalid("redefinition of group name"));
+                        }
+                        self.defer(extension(), extension());
+                        capture = true;
+                        name = Some(n);
+                    }
+                    Some(61) => return self.named_reference(),
+                    _ => return Err(invalid("unknown extension ?P")),
+                },
+                // Atomic group.
+                Some(62) => self.defer(extension(), extension()),
+                // Conditional group.
+                Some(40) => return Err(self.undecided(extension())),
+                None => return Err(invalid("unexpected end of pattern")),
+                Some(_) => return Err(invalid("unknown extension")),
             }
         }
         let number = if capture {
             self.groups += 1;
+            self.widths.push(None);
+            if let Some(name) = name {
+                self.names.push((name, self.groups));
+            }
             Some(self.groups)
         } else {
             None
@@ -455,20 +598,25 @@ impl Parser<'_> {
             return Err(invalid("missing ), unterminated subpattern"));
         }
         self.depth -= 1;
+        self.verbose = verbose;
+        self.lookbehind = lookbehind;
         if let Some(number) = number {
             self.closed.push(number);
+            let width = n.width(&self.widths);
+            self.widths[number] = width;
             Ok(Node::Group(number, Box::new(n)))
         } else if let Some(kind) = look {
-            if kind.starts_with("?<") && n.has_backref() {
-                return Err(unsupported("backreference in lookbehind"));
-            }
             if kind.starts_with("?<") {
-                match n.width() {
+                match n.width(&self.widths) {
                     None => return Err(invalid("look-behind requires fixed-width pattern")),
                     // CPython's compiler refuses a lookbehind wider than its MAXCODE.
                     Some(w) if w > u32::MAX as usize => {
                         return Err(invalid("looks too much behind"));
                     }
+                    Some(_) if self.backrefs > backrefs => self.defer(
+                        unsupported("backreference in lookbehind"),
+                        unsupported("backreference in lookbehind"),
+                    ),
                     Some(_) => (),
                 }
             }
@@ -550,9 +698,11 @@ impl Parser<'_> {
                         "invalid group reference or reference to an open group",
                     ));
                 }
+                self.check_lookbehind_reference(n)?;
+                self.backrefs += 1;
                 Node::Backref(n)
             }
-            78 => return Err(unsupported("named Unicode escape")),
+            78 => return Err(self.undecided(unsupported("named Unicode escape"))),
             112 | 80 | 107 | 103 => return Err(invalid("bad escape")),
             c if c < 128 && (c as u8).is_ascii_alphanumeric() => return Err(invalid("bad escape")),
             _ => Node::Point(c),
@@ -628,7 +778,7 @@ impl Parser<'_> {
         Ok(Node::Class(neg, merged, categories))
     }
     fn quantify(&mut self, n: Node) -> Result<Node> {
-        let bounds = match self.peek() {
+        let bounds = match self.skip()? {
             Some(42) => {
                 self.i += 1;
                 Some((0, None))
@@ -662,9 +812,13 @@ impl Parser<'_> {
             self.i += 1
         }
         if !lazy && self.peek() == Some(43) {
-            return Err(unsupported("possessive quantifier"));
+            self.i += 1;
+            self.defer(
+                unsupported("possessive quantifier"),
+                unsupported("possessive quantifier"),
+            );
         }
-        if self.peek().is_some_and(|c| matches!(c, 42 | 43 | 63)) {
+        if self.skip()?.is_some_and(|c| matches!(c, 42 | 43 | 63)) {
             return Err(invalid("multiple repeat"));
         }
         if self.peek() == Some(123) && self.braces()?.is_some() {

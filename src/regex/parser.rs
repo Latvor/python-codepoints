@@ -555,7 +555,10 @@ impl<'a> Parser<'a> {
                 94 => Node::Start(self.flags.m),
                 36 => Node::End(self.flags.m),
                 40 => self.group()?,
-                42 | 43 | 63 => return Err(invalid("nothing to repeat")),
+                42 | 43 | 63 => {
+                    self.read_ahead()?;
+                    return Err(invalid("nothing to repeat"));
+                }
                 c => {
                     self.literals.push(c);
                     Node::Point(c)
@@ -815,18 +818,23 @@ impl<'a> Parser<'a> {
         }
         Ok(Node::Class(neg, merged, categories))
     }
+    // Repeat diagnostics follow CPython's read-ahead: a lone final backslash
+    // after the quantifier token is reported before the repeat is judged.
     fn quantify(&mut self, n: Node) -> Result<Node> {
         let bounds = match self.skip()? {
             Some(42) => {
                 self.i += 1;
+                self.read_ahead()?;
                 Some((0, None))
             }
             Some(43) => {
                 self.i += 1;
+                self.read_ahead()?;
                 Some((1, None))
             }
             Some(63) => {
                 self.i += 1;
+                self.read_ahead()?;
                 Some((0, Some(1)))
             }
             Some(123) => self.braces()?,
@@ -857,6 +865,8 @@ impl<'a> Parser<'a> {
             );
         }
         if self.skip()?.is_some_and(|c| matches!(c, 42 | 43 | 63)) {
+            self.i += 1;
+            self.read_ahead()?;
             return Err(invalid("multiple repeat"));
         }
         if self.peek() == Some(123) && self.braces()?.is_some() {
@@ -898,6 +908,7 @@ impl<'a> Parser<'a> {
             return Ok(None);
         }
         self.i += 1;
+        self.read_ahead()?;
         let a = match a_digits {
             Some(r) => self.parse_repeat_digits(r)?,
             None => 0,

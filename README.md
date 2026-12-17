@@ -64,12 +64,12 @@ invalid ranges and invalid repetitions — returns `invalid code-point regex`
 errors. Character names are judged as CPython 3.14.4 judges them against Unicode
 16.0.0: names, aliases and algorithmic Hangul, CJK and Tangut names must resolve
 to one code point, which then takes part in range and width checks. A lone
-backslash ending the pattern right after `\N` or the closing brace is reported
-first, as CPython's one-token read-ahead reports it. `tools/unicode_names.py`
-regenerates the packed name tables from CPython 3.14.4's
-`Modules/unicodename_db.h`. This is a bounded dialect, not a pass-through for
-arbitrary backend syntax. Backend compilation, resource and backtracking errors
-also return `Result`, never a negative match.
+backslash ending the pattern right after `\N`, a name's closing brace or a
+quantifier is reported first, as CPython's one-token read-ahead reports it.
+`tools/unicode_names.py` regenerates the packed name tables from CPython
+3.14.4's `Modules/unicodename_db.h`. This is a bounded dialect, not a
+pass-through for arbitrary backend syntax. Backend compilation, resource and
+backtracking errors also return `Result`, never a negative match.
 Patterns longer than 16,384 code points or nested beyond 128 groups are explicitly
 refused before engine construction.
 

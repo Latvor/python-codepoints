@@ -738,3 +738,64 @@ fn named_escapes_keep_cpython_read_ahead_precedence() {
         }
     }
 }
+
+#[test]
+fn repeat_diagnostics_keep_cpython_read_ahead_precedence() {
+    let both = |pat: &str| {
+        let points = PyString::from_points(pat.chars().map(u32::from).collect()).unwrap();
+        [Regex::new(pat), Regex::new_points(&points)]
+    };
+    let end = "invalid code-point regex: bad escape (end of pattern)";
+    let reversed = "invalid code-point regex: min repeat greater than max repeat";
+    let large = "invalid code-point regex: repeat count too large";
+    let multiple = "invalid code-point regex: multiple repeat";
+    let nothing = "invalid code-point regex: nothing to repeat";
+    // CPython reads the token after a quantifier before it judges the repeat, so
+    // only a lone final backslash right there outranks the repeat diagnostic.
+    let mut cases = Vec::new();
+    for operand in ["a", "\\N{DIGIT ONE}", "\\U00000031", "(a)", "[a]"] {
+        for (quantifier, want) in [
+            ("{3,2}", reversed),
+            ("{4294967295}", large),
+            ("{1,4294967295}", large),
+            ("**", multiple),
+            ("*{2}", multiple),
+            ("*??", multiple),
+        ] {
+            let repeat = format!("{operand}{quantifier}");
+            cases.push((format!("{repeat}\\"), end));
+            for tail in ["", "\\\\", "a\\", "?\\"] {
+                cases.push((format!("{repeat}{tail}"), want));
+            }
+        }
+    }
+    for (pat, want) in [
+        ("*", nothing),
+        ("*\\", end),
+        ("^*", nothing),
+        ("^*\\", end),
+        ("{2}\\", end),
+        ("^{2}\\", end),
+        ("\\b{2}a\\", nothing),
+        ("a{2}{3,2}\\", end),
+        ("(?:a{3,2})\\", reversed),
+        ("a{3,2}+\\", reversed),
+        ("a{3,2\\", end),
+        ("a{3\\", end),
+        ("a{\\", end),
+        ("a{,}\\", end),
+    ] {
+        cases.push((pat.to_string(), want));
+    }
+    for (pat, want) in &cases {
+        for result in both(pat) {
+            assert_eq!(result.unwrap_err(), *want, "{pat}");
+        }
+    }
+    // Braces that do not form a quantifier stay literal.
+    for pat in ["a{3,2", "a{}", "a{x}", "a{,"] {
+        for result in both(pat) {
+            assert!(result.is_ok(), "{pat}");
+        }
+    }
+}

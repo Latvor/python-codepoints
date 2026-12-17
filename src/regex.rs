@@ -583,6 +583,23 @@ fn emit(out: &mut String, n: &Node, alphabet: Option<&Alphabet>, ascii: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// Builds `pattern` outside the process pattern cache, so no other test can
+    /// reach the instance or its translated alphabet cache.
+    fn unshared(pattern: &str) -> Regex {
+        let pattern: PyString = pattern.into();
+        let parsed = Parsed::new(&pattern).unwrap();
+        let pattern_has_lone = parsed.node.has_lone();
+        let ascii = (!pattern_has_lone)
+            .then(|| Arc::new(Engines::new(compile(&parsed, None, true)).unwrap()));
+        Regex(Arc::new(Compiled {
+            pattern: format_pattern_spelling(pattern.points()),
+            parsed,
+            pattern_has_lone,
+            ascii,
+            scalar: OnceLock::new(),
+            translated: Mutex::default(),
+        }))
+    }
     #[test]
     fn compiled_scalar_and_alphabet_engines_are_reused() {
         let a = Regex::new("cache.").unwrap();
@@ -670,7 +687,9 @@ mod tests {
     }
     #[test]
     fn translated_cache_is_bounded_and_promotes_hits() {
-        let regex = Regex::new(".").unwrap();
+        // Other tests compile "." too and would share a cached instance, whose
+        // translated cache they could reorder between these accesses.
+        let regex = unshared(".");
         let texts: Vec<_> = (0..3)
             .map(|n| PyString::from_points(vec![0xd800, 0xf0000 + n]).unwrap())
             .collect();

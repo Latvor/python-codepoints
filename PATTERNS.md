@@ -1,7 +1,7 @@
 # Consumer pattern inventory
 
-The scope was derived from the two machine-tools reference commands and a
-search of machine-tools Python, Markdown, PowerShell, command and TOML callers
+The scope was derived from the two host-tooling reference commands and a
+search of host-tooling Python, Markdown, PowerShell, command and TOML callers
 and documentation. No concrete external `--watch` or `--match` recipe appeared
 in that search: the documented public form is repeatable `NAME=REGEX`, compiled
 with ignore-case enabled. That public form now accepts the README's declared

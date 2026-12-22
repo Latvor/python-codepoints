@@ -247,12 +247,9 @@ impl Parsed {
             lookbehind: None,
             backrefs: 0,
         };
-        loop {
-            let (Some(40), Some(63), Some(first)) =
-                (p.skip()?, p.at(1), p.at(2).filter(|c| is_flag(*c)))
-            else {
-                break;
-            };
+        while let (Some(40), Some(63), Some(first)) =
+            (p.skip()?, p.at(1), p.at(2).filter(|c| is_flag(*c)))
+        {
             let start = p.i;
             p.i += 3;
             match p.flag_header(first)? {

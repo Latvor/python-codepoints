@@ -155,12 +155,18 @@ cargo test --locked -j 8
 cargo clippy --locked --all-targets -- -D warnings
 ```
 
+## License
+
+The project is licensed under the MIT License. See [LICENSE](LICENSE).
+
+The [third-party notice](src/regex/NAMES_NOTICE.txt) documents the Python-derived
+Unicode tables, including `src/lowercase.rs` and `src/unicode.rs`.
+
 The character-name tables `src/regex/names_dawg.bin` and
 `src/regex/names_points.bin` are derived from CPython 3.14.4's
 `Modules/unicodename_db.h`, which CPython generates from the Unicode Character
 Database 16.0.0, and `src/regex/names.rs` ports CPython's name lookup.
-`src/regex/NAMES_NOTICE.txt` summarizes the changes. It and
-`src/regex/LICENSE-CPYTHON.txt` (CPython 3.14.4's license, including the PSF
-License Agreement) and `src/regex/LICENSE-UNICODE.txt` (the Unicode License V3
-copyright and permission notice) must accompany every copy of the tables,
-including builds that embed them.
+The notice summarizes the changes. It and
+[CPython's license](src/regex/LICENSE-CPYTHON.txt) (including the PSF License
+Agreement) and the [Unicode License V3](src/regex/LICENSE-UNICODE.txt)
+must accompany every copy of the tables, including builds that embed them.

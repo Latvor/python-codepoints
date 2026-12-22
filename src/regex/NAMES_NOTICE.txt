@@ -1,3 +1,5 @@
+Python-derived Unicode tables
+
 Character-name tables for regex named Unicode escapes
 
 names_dawg.bin and names_points.bin in this directory are derived from
@@ -7,6 +9,19 @@ Tools/unicode/makeunicodedata.py generates from the Unicode Character Database
 16.0.0. names.rs ports the name lookup of CPython 3.14.4's
 Modules/unicodedata.c, and tools/unicode_names.py regenerates both tables from
 that header.
+
+Other Python-derived tables (CPython 3.14, Unicode 16.0.0)
+
+- src/lowercase.rs records the results of CPython's str.lower. Single-code-point
+  mappings are grouped into inclusive ranges with a stride and lowercase offset.
+  Suffix probes with Greek capital sigma identify the effective cased,
+  case-ignorable and uncased context classes for final sigma.
+- src/unicode.rs stores CPython regex word, decimal digit and whitespace
+  membership as inclusive ranges. It also records the four non-ASCII
+  case-insensitive regex exceptions for ASCII letters. Dotted and dotless I
+  (U+0130 and U+0131) are Python-specific differences. Long s (U+017F) and the
+  Kelvin sign (U+212A) also fold to ASCII letters in the pinned regex-syntax
+  engine.
 
 CPython: Copyright (c) 2001 Python Software Foundation; All Rights Reserved.
 LICENSE-CPYTHON.txt is the LICENSE file of CPython 3.14.4 (git blob

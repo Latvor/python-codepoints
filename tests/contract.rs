@@ -340,6 +340,18 @@ fn surrogate_alphabet_survives_64_and_384_punctured_windows() {
             .unwrap()
             .is_empty()
     );
+
+    // Both alphabets map surrogates into the supplementary range. Its class
+    // must still match only the original scalars between the two surrogates.
+    let supplementary = Regex::new(r"[\U00010000-\U0010ffff]+").unwrap();
+    let bmp = Regex::new(r"[^\U00010000-\U0010ffff]+").unwrap();
+    let last = PyString::from_points(vec![0xdfff]).unwrap();
+    for mut text in [subj64, subj384] {
+        let end = text.len();
+        text.append(&last);
+        assert_eq!(supplementary.find_all(&text).unwrap(), vec![1..end]);
+        assert_eq!(bmp.find_all(&text).unwrap(), vec![0..1, end..end + 1]);
+    }
 }
 
 #[test]

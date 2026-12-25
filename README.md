@@ -132,8 +132,10 @@ recently used entry before engine compilation (without holding the cache lock
 during compilation). Translated engines are cached by alphabet;
 original scalars and U+FFFD remain distinct. Exhausted alphabets return errors.
 `Regex::as_str()` renders lone surrogates as `\uxxxx` (or `\U0000xxxx` when
-escaped by an immediately preceding odd run of `\`) so distinct patterns do not
-collide with `\\uXXXX` and recompiling `as_str()` reproduces match behavior.
+escaped by an immediately preceding odd run of `\`). This keeps a surrogate
+distinct from a literal `\` followed by `uXXXX`. Recompiling `as_str()` preserves
+match behavior when the rendered pattern fits the parser's 16,384-code-point
+limit. The expanded escapes count toward that limit.
 The `regex-syntax = "=0.8.11"` runtime dependency pins the simple-fold engine
 to Unicode 16.0.0 (matching CPython 3.14) across consumer lockfiles; table
 digests and fold-orbit witnesses are verified in `tests/unicode_tables.rs` and

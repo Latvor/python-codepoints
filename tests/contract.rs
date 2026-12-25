@@ -215,8 +215,54 @@ fn parser_error_categories_match_cpython_314_validity() {
 }
 
 #[test]
+fn only_json_combines_adjacent_surrogate_escapes() {
+    let scalar = PyString::decode(r#""\ud800\udc00""#).unwrap();
+    let escapes = PyString::decode(r#""\\ud800\\udc00""#).unwrap();
+    assert_eq!(scalar.points(), &[0x10000]);
+    assert_eq!(escapes.as_str(), Some(r"\ud800\udc00"));
+
+    let units = PyString::from_points(vec![0xd800, 0xdc00]).unwrap();
+    let one = Regex::new_points(&scalar).unwrap();
+    let two = Regex::new_points(&escapes).unwrap();
+    assert_eq!(one.find(&scalar).unwrap(), Some(0..1));
+    assert_eq!(one.find(&units).unwrap(), None);
+    assert_eq!(two.find(&units).unwrap(), Some(0..2));
+    assert_eq!(two.find(&scalar).unwrap(), None);
+
+    let fixed = PyString::decode(r#""(?<=\ud800\udc00|a)x""#).unwrap();
+    let mixed = PyString::decode(r#""(?<=\\ud800\\udc00|a)x""#).unwrap();
+    let re = Regex::new_points(&fixed).unwrap();
+    assert_eq!(re.find(&"\u{10000}x".into()).unwrap(), Some(1..2));
+    assert_eq!(
+        Regex::new_points(&mixed).unwrap_err(),
+        "invalid code-point regex: look-behind requires fixed-width pattern"
+    );
+}
+
+#[test]
+fn recompiling_as_str_counts_the_expanded_surrogate_escape() {
+    // Each backslash-surrogate pair renders as ten ASCII points.
+    let render = |suffix: &str| {
+        let mut points = [0x5c, 0xd800].repeat(1638);
+        points.extend(suffix.chars().map(u32::from));
+        Regex::new_points(&PyString::from_points(points).unwrap()).unwrap()
+    };
+    let at_limit = render("abc\u{10000}");
+    assert_eq!(at_limit.as_str().chars().count(), 16_384);
+    Regex::new(at_limit.as_str()).unwrap();
+
+    let over_limit = render("abc\u{10000}d");
+    assert_eq!(over_limit.as_str().chars().count(), 16_385);
+    assert_eq!(
+        Regex::new(over_limit.as_str()).unwrap_err(),
+        "unsupported code-point regex: pattern length exceeds 16384 code points"
+    );
+}
+
+#[test]
 fn as_str_distinguishes_escaped_lone_surrogate_from_literal_backslash_escape_and_roundtrips() {
-    let escaped_lone = Regex::new_points(&PyString::from_points(vec![0x5c, 0xd800]).unwrap()).unwrap();
+    let escaped_lone =
+        Regex::new_points(&PyString::from_points(vec![0x5c, 0xd800]).unwrap()).unwrap();
     let literal_escape = Regex::new(r"\\ud800").unwrap();
     let bare_lone = Regex::new_points(&PyString::from_points(vec![0xd800]).unwrap()).unwrap();
     let double_bs_lone =

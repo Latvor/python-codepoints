@@ -41,6 +41,22 @@ fn iteration_retries_nonempty_at_the_same_position() {
     }
 }
 #[test]
+fn lookaround_captures_keep_point_spans_across_an_empty_match_retry() {
+    let text = PyString::from_points(vec![0xd800]).unwrap();
+    let regex = Regex::new("(?=(.))|(?<=(.))|(.)").unwrap();
+    let all = regex.captures_all(&text).unwrap();
+
+    // Both assertions capture the same point outside their empty whole matches.
+    // Only the consuming branch can win the retry at the start.
+    assert_eq!(all.len(), 3);
+    assert_eq!(all[0].0, vec![Some(0..0), Some(0..1), None, None]);
+    assert_eq!(all[1].0, vec![Some(0..1), None, None, Some(0..1)]);
+    assert_eq!(all[2].0, vec![Some(1..1), None, Some(0..1), None]);
+    assert_eq!(regex.captures(&text).unwrap().unwrap().0, all[0].0);
+    assert_eq!(text.slice(all[0].get(1).unwrap()), text);
+    assert_eq!(text.slice(all[2].get(2).unwrap()), text);
+}
+#[test]
 fn ordinary_text_never_needs_a_surrogate_alphabet() {
     let text = PyString::from_points((0..64).map(|n| 0xf0000 + n * 2048).collect()).unwrap();
     assert_eq!(Regex::new(r":\d+$").unwrap().find(&text).unwrap(), None);
